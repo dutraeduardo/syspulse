@@ -9,6 +9,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SysPulse.Domain\SysPulse.Domain.csproj" />
+    <ProjectReference Include="..\SysPulse.Application\SysPulse.Application.csproj" />
     <ProjectReference Include="..\SysPulse.Infrastructure\SysPulse.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

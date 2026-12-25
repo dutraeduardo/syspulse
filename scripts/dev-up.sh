@@ -6,9 +6,7 @@ export DOTNET_ROOT="${DOTNET_ROOT:-$HOME/.dotnet}"
 export PATH="$DOTNET_ROOT:$PATH"
 
 API_PORT="5190"
-WEB_PORT="3190"
 API_URL="http://127.0.0.1:${API_PORT}"
-WEB_URL="http://127.0.0.1:${WEB_PORT}"
 DATA_DIR="${SYSPULSE_DATA_DIR:-$ROOT_DIR/.local-data}"
 DB_PATH="${SYSPULSE_DB_PATH:-$DATA_DIR/syspulse.db}"
 
@@ -22,7 +20,6 @@ if [[ -z "${SYSPULSE_API_KEY:-}" ]]; then
   fi
   export SYSPULSE_API_KEY
   echo "[syspulse] Generated ephemeral session SYSPULSE_API_KEY (not saved to disk)."
-  echo "[syspulse] Use this key in the Alerts -> Rules tab if editing rules: ${SYSPULSE_API_KEY}"
 fi
 
 PIDS=()
@@ -44,10 +41,15 @@ if [[ ! -x "$AGENT_BIN" ]]; then
   cargo build --release --manifest-path "$ROOT_DIR/agent/syspulse-agent/Cargo.toml"
 fi
 
+DESKTOP_BIN="$ROOT_DIR/desktop/target/release/syspulse-desktop"
+if [[ ! -x "$DESKTOP_BIN" ]]; then
+  echo "[syspulse] Building Rust release desktop console..."
+  cargo build --release --manifest-path "$ROOT_DIR/desktop/Cargo.toml"
+fi
+
 echo "[syspulse] Starting .NET 9 API on ${API_URL}..."
 ASPNETCORE_URLS="$API_URL" \
 SYSPULSE_DB_PATH="$DB_PATH" \
-SYSPULSE_CORS_ORIGINS="${WEB_URL},http://localhost:${WEB_PORT}" \
 dotnet run --project "$ROOT_DIR/backend/src/SysPulse.Api/SysPulse.Api.csproj" -c Release --no-launch-profile &
 PIDS+=("$!")
 
@@ -63,15 +65,5 @@ echo "[syspulse] Starting Rust collector agent -> ${API_URL}/api/v1/ingest..."
 "$AGENT_BIN" --endpoint "${API_URL}/api/v1/ingest" --interval-ms 1000 &
 PIDS+=("$!")
 
-if [[ ! -d "$ROOT_DIR/web/node_modules" ]]; then
-  echo "[syspulse] Installing web dependencies..."
-  npm --prefix "$ROOT_DIR/web" install --no-audit --no-fund
-fi
-
-echo "[syspulse] Starting Next.js console on ${WEB_URL}..."
-NEXT_PUBLIC_API_BASE_URL="$API_URL" \
-npm --prefix "$ROOT_DIR/web" run dev &
-PIDS+=("$!")
-
-echo "[syspulse] Ready! Open ${WEB_URL} (Ctrl+C to stop all services)."
-wait
+echo "[syspulse] Launching native syspulse-desktop console..."
+"$DESKTOP_BIN" --api-url "$API_URL"

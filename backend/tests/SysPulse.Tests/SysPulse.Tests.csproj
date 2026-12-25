@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\SysPulse.Domain\SysPulse.Domain.csproj" />
+    <ProjectReference Include="..\..\src\SysPulse.Application\SysPulse.Application.csproj" />
     <ProjectReference Include="..\..\src\SysPulse.Infrastructure\SysPulse.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\SysPulse.Api\SysPulse.Api.csproj" />
   </ItemGroup>

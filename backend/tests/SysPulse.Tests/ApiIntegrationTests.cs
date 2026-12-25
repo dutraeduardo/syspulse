@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using SysPulse.Domain.Alerts;
 using SysPulse.Domain.Models;
+using SysPulse.Infrastructure.Streaming;
 using Xunit;
 
 namespace SysPulse.Tests;
@@ -41,11 +42,10 @@ public sealed class ApiIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task RejectsUnauthorized_IngestsValid_TriggersAlerts_CrudRules_AndStreamsSse()
+    public async Task RejectsUnauthorized_IngestsValid_ManagesAlertsAndThresholds_AndStreamsSse()
     {
         using var client = _factory.CreateClient();
 
-        // Security headers on /health
         var healthRes = await client.GetAsync("/health");
         Assert.Equal(HttpStatusCode.OK, healthRes.StatusCode);
         Assert.Equal("nosniff", healthRes.Headers.GetValues("X-Content-Type-Options").Single());
@@ -54,9 +54,14 @@ public sealed class ApiIntegrationTests : IDisposable
 
         var sample = TestSamples.Create(DateTimeOffset.UtcNow, cpuTotal: 96.5);
 
-        // Missing API key -> 401
-        var unauthRes = await client.PostAsJsonAsync("/api/v1/ingest", sample, JsonOptions);
-        Assert.Equal(HttpStatusCode.Unauthorized, unauthRes.StatusCode);
+        // Unauthenticated writes -> 401
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/v1/ingest", sample, JsonOptions)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PutAsJsonAsync("/api/v1/thresholds", new
+        {
+            cpu_percent = 70.0, memory_percent = 80.0, temp_celsius = 75.0, disk_percent = 85.0
+        }, JsonOptions)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/v1/alerts/abc/ack", null)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/v1/alerts/abc/resolve", null)).StatusCode);
 
         // Wrong API key -> 401
         using var wrongReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest")
@@ -64,10 +69,27 @@ public sealed class ApiIntegrationTests : IDisposable
             Content = JsonContent.Create(sample, options: JsonOptions)
         };
         wrongReq.Headers.Add("X-Api-Key", "wrong-key");
-        var wrongRes = await client.SendAsync(wrongReq);
-        Assert.Equal(HttpStatusCode.Unauthorized, wrongRes.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(wrongReq)).StatusCode);
 
-        // Create immediate alert rule (for_seconds: 0) via authorized POST
+        // Update thresholds via authorized PUT
+        using var threshReq = new HttpRequestMessage(HttpMethod.Put, "/api/v1/thresholds")
+        {
+            Content = JsonContent.Create(new
+            {
+                cpu_percent = 80.0,
+                memory_percent = 82.0,
+                temp_celsius = 79.0,
+                disk_percent = 88.0
+            }, options: JsonOptions)
+        };
+        threshReq.Headers.Add("X-Api-Key", TestApiKey);
+        var threshRes = await client.SendAsync(threshReq);
+        Assert.Equal(HttpStatusCode.OK, threshRes.StatusCode);
+        var updatedThresholds = await threshRes.Content.ReadFromJsonAsync<AlertThresholds>(JsonOptions);
+        Assert.NotNull(updatedThresholds);
+        Assert.Equal(80.0, updatedThresholds.CpuPercent);
+
+        // Create immediate alert rule (for_seconds: 0)
         using var createRuleReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/rules")
         {
             Content = JsonContent.Create(new
@@ -95,19 +117,16 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal("text/event-stream", sseRes.Content.Headers.ContentType?.MediaType);
         await using var sseStream = await sseRes.Content.ReadAsStreamAsync(sseCts.Token);
         using var sseReader = new StreamReader(sseStream);
-        var connectLine = await sseReader.ReadLineAsync(sseCts.Token);
-        Assert.Equal(": connected", connectLine);
+        Assert.Equal(": connected", await sseReader.ReadLineAsync(sseCts.Token));
 
-        // Valid ingest -> 202 Accepted and emits alert
+        // Valid ingest -> 202 Accepted and emits active alert
         using var ingestReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest")
         {
             Content = JsonContent.Create(sample, options: JsonOptions)
         };
         ingestReq.Headers.Add("X-Api-Key", TestApiKey);
-        var ingestRes = await client.SendAsync(ingestReq);
-        Assert.Equal(HttpStatusCode.Accepted, ingestRes.StatusCode);
+        Assert.Equal(HttpStatusCode.Accepted, (await client.SendAsync(ingestReq)).StatusCode);
 
-        // Verify SSE delivers telemetry event
         var sawTelemetryEvent = false;
         for (var i = 0; i < 8; i++)
         {
@@ -120,40 +139,84 @@ public sealed class ApiIntegrationTests : IDisposable
         }
         Assert.True(sawTelemetryEvent);
 
-        // Latest sample matches
+        // Hosts endpoint lists the ingested host
+        var hosts = await client.GetFromJsonAsync<List<HostSummary>>("/api/v1/hosts", JsonOptions);
+        Assert.NotNull(hosts);
+        Assert.Contains(hosts, h => h.HostId == "test-host");
+
+        // Latest sample and 1m history
         var latest = await client.GetFromJsonAsync<TelemetrySample>("/api/v1/metrics/latest", JsonOptions);
         Assert.NotNull(latest);
         Assert.Equal(96.5, latest.Cpu.TotalPercent);
 
-        // Active alert queryable
+        var history1m = await client.GetFromJsonAsync<List<TelemetrySample>>("/api/v1/metrics/history?window=1m", JsonOptions);
+        Assert.NotNull(history1m);
+        Assert.NotEmpty(history1m);
+
+        // Active alert -> Ack -> Resolve
         var alerts = await client.GetFromJsonAsync<List<AlertEvent>>("/api/v1/alerts?status=active", JsonOptions);
         Assert.NotNull(alerts);
-        Assert.Contains(alerts, a => a.RuleId == createdRule.Id && a.Status == AlertState.Firing);
+        var activeAlert = Assert.Single(alerts, a => a.RuleId == createdRule.Id);
+        Assert.Equal(AlertState.Active, activeAlert.Status);
 
-        // Update rule
-        using var putReq = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/rules/{createdRule.Id}")
+        using var ackReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/alerts/{activeAlert.Id}/ack")
         {
-            Content = JsonContent.Create(new
-            {
-                name = "Immediate CPU Test Updated",
-                metric = "cpu.total_percent",
-                @operator = "Gt",
-                threshold = 95.0,
-                severity = "Warning",
-                for_seconds = 0,
-                cooldown_seconds = 0,
-                enabled = false
-            }, options: JsonOptions)
+            Content = JsonContent.Create(new { acknowledged_by = "desktop-op" }, options: JsonOptions)
         };
-        putReq.Headers.Add("X-Api-Key", TestApiKey);
-        var putRes = await client.SendAsync(putReq);
-        Assert.Equal(HttpStatusCode.OK, putRes.StatusCode);
+        ackReq.Headers.Add("X-Api-Key", TestApiKey);
+        var ackRes = await client.SendAsync(ackReq);
+        Assert.Equal(HttpStatusCode.OK, ackRes.StatusCode);
+        var acked = await ackRes.Content.ReadFromJsonAsync<AlertEvent>(JsonOptions);
+        Assert.NotNull(acked);
+        Assert.Equal(AlertState.Acknowledged, acked.Status);
+
+        using var resolveReq = new HttpRequestMessage(HttpMethod.Post, $"/api/v1/alerts/{activeAlert.Id}/resolve");
+        resolveReq.Headers.Add("X-Api-Key", TestApiKey);
+        var resolveRes = await client.SendAsync(resolveReq);
+        Assert.Equal(HttpStatusCode.OK, resolveRes.StatusCode);
+        var resolved = await resolveRes.Content.ReadFromJsonAsync<AlertEvent>(JsonOptions);
+        Assert.NotNull(resolved);
+        Assert.Equal(AlertState.Resolved, resolved.Status);
 
         // Delete rule
         using var delReq = new HttpRequestMessage(HttpMethod.Delete, $"/api/v1/rules/{createdRule.Id}");
         delReq.Headers.Add("X-Api-Key", TestApiKey);
-        var delRes = await client.SendAsync(delReq);
-        Assert.Equal(HttpStatusCode.NoContent, delRes.StatusCode);
+        Assert.Equal(HttpStatusCode.NoContent, (await client.SendAsync(delReq)).StatusCode);
+    }
+
+    [Fact]
+    public async Task FailsClosed503_WhenApiKeyUnset()
+    {
+        var tempDb = Path.Combine(Path.GetTempPath(), $"syspulse_failclosed_{Guid.NewGuid():N}.db");
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureAppConfiguration((_, config) =>
+            {
+                config.AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["SYSPULSE_API_KEY"] = "",
+                    ["SYSPULSE_DB_PATH"] = tempDb
+                });
+            });
+        });
+
+        try
+        {
+            using var client = factory.CreateClient();
+            var sample = TestSamples.Create(DateTimeOffset.UtcNow);
+            var res = await client.PostAsJsonAsync("/api/v1/ingest", sample, JsonOptions);
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, res.StatusCode);
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+            {
+                if (File.Exists(tempDb + suffix))
+                {
+                    try { File.Delete(tempDb + suffix); } catch { /* cleanup */ }
+                }
+            }
+        }
     }
 
     [Fact]
@@ -166,8 +229,7 @@ public sealed class ApiIntegrationTests : IDisposable
             Content = JsonContent.Create(bad, options: JsonOptions)
         };
         req.Headers.Add("X-Api-Key", TestApiKey);
-        var res = await client.SendAsync(req);
-        Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(req)).StatusCode);
     }
 
     [Fact]
@@ -175,8 +237,7 @@ public sealed class ApiIntegrationTests : IDisposable
     {
         using var client = _factory.CreateClient();
         using var content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json");
-        var res = await client.PostAsync("/api/v1/ingest", content);
-        Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsync("/api/v1/ingest", content)).StatusCode);
     }
 
     [Fact]
@@ -190,18 +251,14 @@ public sealed class ApiIntegrationTests : IDisposable
             Content = JsonContent.Create(sample, options: JsonOptions)
         };
         dupKeyReq.Headers.TryAddWithoutValidation("X-Api-Key", [TestApiKey, TestApiKey]);
-        var dupRes = await client.SendAsync(dupKeyReq);
-        Assert.Equal(HttpStatusCode.Unauthorized, dupRes.StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.SendAsync(dupKeyReq)).StatusCode);
 
         using var futureReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest")
         {
-            Content = JsonContent.Create(
-                TestSamples.Create(DateTimeOffset.UtcNow.AddHours(2)),
-                options: JsonOptions)
+            Content = JsonContent.Create(TestSamples.Create(DateTimeOffset.UtcNow.AddHours(2)), options: JsonOptions)
         };
         futureReq.Headers.Add("X-Api-Key", TestApiKey);
-        var futureRes = await client.SendAsync(futureReq);
-        Assert.Equal(HttpStatusCode.BadRequest, futureRes.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(futureReq)).StatusCode);
 
         using var badEnumReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/rules")
         {
@@ -211,29 +268,14 @@ public sealed class ApiIntegrationTests : IDisposable
                 "application/json")
         };
         badEnumReq.Headers.Add("X-Api-Key", TestApiKey);
-        var badEnumRes = await client.SendAsync(badEnumReq);
-        Assert.Equal(HttpStatusCode.BadRequest, badEnumRes.StatusCode);
-    }
-
-    [Fact]
-    public void Broadcaster_EnforcesMaxSubscriberCap()
-    {
-        var broadcaster = new SysPulse.Api.Streaming.TelemetryBroadcaster(maxSubscribers: 2);
-        var s1 = broadcaster.TrySubscribe();
-        var s2 = broadcaster.TrySubscribe();
-        var s3 = broadcaster.TrySubscribe();
-        Assert.NotNull(s1);
-        Assert.NotNull(s2);
-        Assert.Null(s3);
-        broadcaster.Unsubscribe(s1.Value.Id);
-        Assert.NotNull(broadcaster.TrySubscribe());
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.SendAsync(badEnumReq)).StatusCode);
     }
 
     [Fact]
     public void Broadcaster_EnforcesMaxSubscriberCapUnderConcurrency()
     {
         const int cap = 4;
-        var broadcaster = new SysPulse.Api.Streaming.TelemetryBroadcaster(maxSubscribers: cap);
+        var broadcaster = new TelemetryBroadcaster(maxSubscribers: cap);
         var accepted = 0;
 
         Parallel.For(0, 32, _ =>

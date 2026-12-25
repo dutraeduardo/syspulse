@@ -28,7 +28,7 @@ public enum AlertSeverity
 }
 
 /// <summary>
-/// Lifecycle state of an alert rule evaluation for a specific host.
+/// Lifecycle state of an alert rule evaluation or alert event.
 /// </summary>
 public enum AlertState
 {
@@ -38,11 +38,63 @@ public enum AlertState
     /// <summary>Condition holds but has not yet elapsed <c>ForSeconds</c>.</summary>
     Pending,
 
-    /// <summary>Alert is actively firing.</summary>
-    Firing,
+    /// <summary>Alert is actively firing and awaiting attention.</summary>
+    Active,
 
-    /// <summary>Previously firing alert has returned to normal bounds.</summary>
+    /// <summary>Active alert has been acknowledged by an operator.</summary>
+    Acknowledged,
+
+    /// <summary>Previously active alert has returned to normal bounds or was resolved manually.</summary>
     Resolved
+}
+
+/// <summary>
+/// Catalog of metric selector keys supported by alert rules.
+/// </summary>
+public static class AlertMetrics
+{
+    /// <summary>All metric selector keys supported by the alert engine.</summary>
+    public static readonly IReadOnlySet<string> Supported = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "cpu.total_percent",
+        "memory.used_percent",
+        "swap.used_percent",
+        "load.one_min",
+        "thermal.max_celsius",
+        "disk.used_percent",
+        "disk.write_mb_per_sec",
+        "net.rx_mb_per_sec"
+    };
+
+    /// <summary>Canonical rule ID for aggregate CPU threshold.</summary>
+    public const string DefaultCpuRuleId = "default-cpu-high";
+
+    /// <summary>Canonical rule ID for memory utilization threshold.</summary>
+    public const string DefaultMemoryRuleId = "default-mem-high";
+
+    /// <summary>Canonical rule ID for thermal sensor threshold.</summary>
+    public const string DefaultTempRuleId = "default-temp-high";
+
+    /// <summary>Canonical rule ID for root disk utilization threshold.</summary>
+    public const string DefaultDiskRuleId = "default-disk-high";
+}
+
+/// <summary>
+/// Simplified high-level alert thresholds exposed for desktop operator configuration.
+/// </summary>
+public sealed record AlertThresholds
+{
+    /// <summary>CPU utilization alert threshold percentage (0..100).</summary>
+    public required double CpuPercent { get; init; }
+
+    /// <summary>RAM utilization alert threshold percentage (0..100).</summary>
+    public required double MemoryPercent { get; init; }
+
+    /// <summary>Maximum thermal sensor threshold in degrees Celsius.</summary>
+    public required double TempCelsius { get; init; }
+
+    /// <summary>Root disk utilization alert threshold percentage (0..100).</summary>
+    public required double DiskPercent { get; init; }
 }
 
 /// <summary>
@@ -65,13 +117,13 @@ public sealed record AlertRule
     /// <summary>Numeric threshold value.</summary>
     public required double Threshold { get; init; }
 
-    /// <summary>Alert severity emitted when firing.</summary>
+    /// <summary>Alert severity emitted when active.</summary>
     public required AlertSeverity Severity { get; init; }
 
-    /// <summary>Sustained duration in seconds required before firing.</summary>
+    /// <summary>Sustained duration in seconds required before becoming active.</summary>
     public required int ForSeconds { get; init; }
 
-    /// <summary>Minimum quiet period in seconds after resolution before re-firing.</summary>
+    /// <summary>Minimum quiet period in seconds after resolution before re-activating.</summary>
     public required int CooldownSeconds { get; init; }
 
     /// <summary>Whether the rule is actively evaluated.</summary>
@@ -79,7 +131,7 @@ public sealed record AlertRule
 }
 
 /// <summary>
-/// Persisted alert transition event emitted by <see cref="AlertEngine"/>.
+/// Persisted alert event managed through <c>Active -&gt; Acknowledged -&gt; Resolved</c> lifecycle states.
 /// </summary>
 public sealed record AlertEvent
 {
@@ -101,7 +153,7 @@ public sealed record AlertEvent
     /// <summary>Severity level.</summary>
     public required AlertSeverity Severity { get; init; }
 
-    /// <summary>Transition status (<see cref="AlertState.Firing"/> or <see cref="AlertState.Resolved"/>).</summary>
+    /// <summary>Lifecycle status (<see cref="AlertState.Active"/>, <see cref="AlertState.Acknowledged"/>, or <see cref="AlertState.Resolved"/>).</summary>
     public required AlertState Status { get; init; }
 
     /// <summary>Metric value observed at transition time.</summary>
@@ -115,4 +167,13 @@ public sealed record AlertEvent
 
     /// <summary>Human-readable summary message.</summary>
     public required string Message { get; init; }
+
+    /// <summary>UTC timestamp when the alert was acknowledged, if any.</summary>
+    public DateTimeOffset? AcknowledgedAtUtc { get; init; }
+
+    /// <summary>UTC timestamp when the alert was resolved, if any.</summary>
+    public DateTimeOffset? ResolvedAtUtc { get; init; }
+
+    /// <summary>Optional operator identifier who acknowledged the alert.</summary>
+    public string? AcknowledgedBy { get; init; }
 }

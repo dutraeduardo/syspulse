@@ -3,6 +3,26 @@
 All notable changes to `syspulse` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-25
+
+### Added
+- **Clean Architecture + CQRS + MediatR (`backend/`)**: introduced `SysPulse.Application` with MediatR commands/queries, `ValidationBehavior` (FluentValidation), and `AuditLoggingBehavior`, keeping `SysPulse.Domain` dependency-free (`0` NuGet packages) and moving `AlertEngine` and `TelemetryBroadcaster` into `SysPulse.Infrastructure`.
+- **Alert lifecycle & threshold management (`backend/`)**: added `GET /api/v1/hosts`, `POST /api/v1/alerts/{id}/ack`, `POST /api/v1/alerts/{id}/resolve`, `GET /api/v1/thresholds`, `PUT /api/v1/thresholds`, `1m` history window, and `disk.used_percent` metric/default rule (`default-disk-high`).
+- **Native pure-Rust desktop console (`desktop/` -> `syspulse-desktop`)**: built with `eframe`/`egui` + `egui_plot` (zero WebView, zero Node.js), `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, real-time SSE streaming charts (CPU, Memory/Swap, Disk I/O, Network I/O, Thermal, Load, Per-Core CPU), Alert Center with Ack/Resolve, configurable thresholds UI, host selector, and RFC-4180 CSV / pretty JSON export with formula-injection neutralization.
+- **Tests**: added `CqrsHandlersTests.cs` (total 13 xUnit tests), agent unit tests (11), and desktop unit tests (config URL validation, SSE parser, ring buffer, alert upsert/count, JSON/CSV export).
+
+### Changed
+- **API & docs**: updated `README.md`, `docs/ARCHITECTURE.md`, `docs/API.md`, `docs/SECURITY.md`, `docker-compose.yml`, `scripts/dev-up.sh`, `scripts/harness-check.mjs`, and `.github/workflows/ci.yml` to target the native Rust desktop app and .NET 9 Clean Architecture stack.
+
+### Removed
+- **Next.js / Node.js web console (`web/`)**: removed completely in favor of `desktop/` (`syspulse-desktop`).
+
+### Security & Invariants Preserved
+- Constant-time `X-Api-Key` verification (`CryptographicOperations.FixedTimeEquals`) executed **before** JSON model binding.
+- Fail-closed `HTTP 503` on protected write endpoints when `SYSPULSE_API_KEY` is unset/empty.
+- SQLite WAL mode with `Cache=Private`, `busy_timeout=5000`, `synchronous=NORMAL`, and strictly parameterized SQL.
+- Atomic SSE subscriber limit (`128`, `Interlocked.CompareExchange`, `HTTP 429` on saturation) and anti-ghost retention pruning for resolved `alert_events`.
+
 ## [0.1.2] - 2026-12-25
 
 ### Fixed & Hardened

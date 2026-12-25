@@ -1,0 +1,21 @@
+[package]
+name = "syspulse-desktop"
+version = "1.0.0"
+edition = "2021"
+description = "Native pure-Rust desktop observability console for syspulse (eframe/egui + egui_plot, zero WebView)"
+license = "MIT"
+rust-version = "1.85"
+
+[dependencies]
+eframe = "0.31.1"
+egui = "0.31.1"
+egui_plot = "0.31.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ureq = { version = "3.6", features = ["json"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

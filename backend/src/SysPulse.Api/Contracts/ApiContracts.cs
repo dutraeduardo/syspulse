@@ -39,6 +39,33 @@ public sealed record IngestResponse
 }
 
 /// <summary>
+/// Optional request body for acknowledging an alert event.
+/// </summary>
+public sealed record AcknowledgeAlertRequest
+{
+    /// <summary>Optional operator name or handle acknowledging the alert.</summary>
+    public string? AcknowledgedBy { get; init; }
+}
+
+/// <summary>
+/// Request payload for updating core alert thresholds (CPU %, RAM %, Temp °C, Disk %).
+/// </summary>
+public sealed record UpdateThresholdsRequest
+{
+    /// <summary>CPU utilization alert threshold percentage (1..100).</summary>
+    public required double CpuPercent { get; init; }
+
+    /// <summary>RAM utilization alert threshold percentage (1..100).</summary>
+    public required double MemoryPercent { get; init; }
+
+    /// <summary>Maximum thermal sensor threshold in degrees Celsius (20..130).</summary>
+    public required double TempCelsius { get; init; }
+
+    /// <summary>Root disk utilization alert threshold percentage (1..100).</summary>
+    public required double DiskPercent { get; init; }
+}
+
+/// <summary>
 /// Request payload for creating or updating an alert rule.
 /// </summary>
 public sealed record UpsertRuleRequest

@@ -3,8 +3,8 @@
 Real-time Linux telemetry and observability platform built with three minimal, production-hardened layers:
 
 - **Pure-Rust kernel collector (`agent/syspulse-agent`)** — zero external crates, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, reading `/proc` and `/sys` directly with a bounded FIFO ring buffer.
-- **.NET 9 API & Alert Engine (`backend/`)** — Minimal API, SQLite WAL persistence, stateful `Ok -> Pending -> Firing -> Resolved` alert engine, constant-time API key authentication, rate limiting, and Server-Sent Events (SSE).
-- **Next.js live console (`web/`)** — industrial dark UI (`tabular-nums`), custom zero-dependency SVG charts, per-core CPU load matrix, I/O & thermal views, and interactive rule management.
+- **.NET 9 API & Alert Engine (`backend/`)** — Clean Architecture (`Domain` / `Application` / `Infrastructure` / `Api`), CQRS with MediatR + FluentValidation pipeline behaviors, SQLite WAL persistence, stateful `Ok -> Pending -> Active -> Acknowledged -> Resolved` alert engine, constant-time API key authentication, rate limiting, and Server-Sent Events (SSE).
+- **Native pure-Rust desktop console (`desktop/` -> `syspulse-desktop`)** — `eframe`/`egui` + `egui_plot` with **zero WebView / zero Node.js**, `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, real-time SSE charts, Alert Center with Ack/Resolve, configurable thresholds, and JSON/CSV export.
 
 ## Architecture
 
@@ -12,36 +12,22 @@ Real-time Linux telemetry and observability platform built with three minimal, p
 /proc & /sys (read-only)
    │
    ▼
-syspulse-agent (Rust, pure std, 442 KB stripped, ~2.2 MB RSS)
+syspulse-agent (Rust, pure std, stripped LTO release binary)
    │  HTTP/1.1 POST /api/v1/ingest  (X-Api-Key from env, bounded FIFO ring buffer)
    ▼
-SysPulse.Api (.NET 9 Minimal API)
-   ├── FixedTimeEquals auth + rate limiter + 256 KB body cap
-   ├── SQLite WAL repository (parameterized SQL + downsampling + retention job)
-   ├── AlertEngine (Ok -> Pending -> Firing -> Resolved + ForSeconds + Cooldown)
-   └── TelemetryBroadcaster (SSE text/event-stream + 15s heartbeat)
+SysPulse.Api (.NET 9 Clean Architecture + CQRS + MediatR)
+   ├── SysPulse.Domain          (zero NuGet packages, pure models & interfaces)
+   ├── SysPulse.Application     (MediatR handlers + FluentValidation + AuditLogging behaviors)
+   ├── SysPulse.Infrastructure  (SQLite WAL + AlertEngine + TelemetryBroadcaster + Retention)
+   └── SysPulse.Api             (FixedTimeEquals auth + fail-closed 503 + rate limiter + 256 KB cap)
    │
-   ▼
-web (Next.js 15 + TypeScript strict + Tailwind CSS + SVG charts)
+   ▼  GET /api/v1/stream (SSE) + REST (/hosts, /metrics/*, /alerts, /thresholds, /rules)
+syspulse-desktop (Rust, eframe/egui + egui_plot, zero WebView)
 ```
-
-## Measured Host Footprint
-
-Measured on Fedora 45 (`x86_64`, Linux `7.3.9`, 16 logical cores):
-
-| Metric | Measured Value |
-|--------|----------------|
-| Rust agent release binary (stripped, LTO) | **442 KB (452,128 bytes)** |
-| Rust agent runtime RSS (`VmRSS` / `VmHWM`) | **2,212 kB (~2.2 MB)** |
-| Rust agent external crates | **0** (`std` only) |
-| `SysPulse.Domain` NuGet packages | **0** |
-| Web First Load JS (`/` route) | **112 kB (9.51 kB route)** |
-| Automated tests | **11 Rust + 11 xUnit + 4 Web tests (3 suites, PASS)** |
-| Compiler / doc warnings | **0** (`rustdoc`, `dotnet CS1591`, `tsc --noEmit`) |
 
 ## Quick Start (1 Command)
 
-Prerequisites: Rust (`cargo`), .NET 9 SDK, Node.js 20+.
+Prerequisites: Rust (`cargo`), .NET 9 SDK.
 
 ```bash
 bash scripts/dev-up.sh
@@ -50,28 +36,48 @@ bash scripts/dev-up.sh
 The runner generates an ephemeral `SYSPULSE_API_KEY` (via `openssl rand -hex 24` when unset), starts:
 
 - API: `http://127.0.0.1:5190`
-- Console: `http://127.0.0.1:3190`
 - Agent: streams real host `/proc` and `/sys` samples every `1000 ms`
+- Desktop: launches `syspulse-desktop` connected to the API (SSE live feed)
 
-Press `Ctrl+C` to terminate all child processes cleanly.
+Press `Ctrl+C` (or close the desktop window) to terminate cleanly.
 
-### Docker Compose
+### Manual Run Commands
+
+```bash
+# 1. Start .NET 9 API
+export SYSPULSE_API_KEY="$(openssl rand -hex 24)"
+ASPNETCORE_URLS="http://127.0.0.1:5190" \
+SYSPULSE_DB_PATH="$PWD/.local-data/syspulse.db" \
+dotnet run --project backend/src/SysPulse.Api/SysPulse.Api.csproj -c Release --no-launch-profile
+
+# 2. Start Rust kernel collector agent
+./agent/syspulse-agent/target/release/syspulse-agent \
+  --endpoint http://127.0.0.1:5190/api/v1/ingest --interval-ms 1000
+
+# 3. Start native Rust desktop console
+SYSPULSE_API_KEY="$SYSPULSE_API_KEY" \
+./desktop/target/release/syspulse-desktop --api-url http://127.0.0.1:5190
+```
+
+### Docker Compose (API + Agent)
 
 ```bash
 export SYSPULSE_API_KEY="$(openssl rand -hex 24)"
 docker compose up --build
 ```
 
-All containers use multi-stage builds and run as non-root users; the agent mounts `/proc` and `/sys` read-only.
+All containers use multi-stage builds and run as non-root users; the agent mounts `/proc` and `/sys` read-only. Run `syspulse-desktop` natively on your workstation against `http://127.0.0.1:5190`.
 
 ## Security Model
 
-- `SYSPULSE_API_KEY` is never accepted as a CLI argument (prevents `ps` exposure) and never committed to git.
+- `SYSPULSE_API_KEY` is never accepted as a CLI argument in either `syspulse-agent` or `syspulse-desktop` (prevents `ps` exposure) and never committed to git.
 - Write routes validate `X-Api-Key` using `CryptographicOperations.FixedTimeEquals` **before** JSON model binding and fail closed when unconfigured (`HTTP 503`).
-- All SQLite queries are parameterized; WAL mode avoids read/write stalls.
-- API sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` (mirrored in `web/next.config.ts`), explicit CORS allowlist, `256 KB` payload cap, per-client-IP ingest/read rate limiters, and a `128`-subscriber SSE cap.
-- Agent rejects CRLF/control characters in endpoints and `SYSPULSE_API_KEY`, handles IPv6 authority cleanly, and redacts secrets from `Debug` formatting.
-- Verified with `trufflehog` (`0` verified, `0` unverified secrets).
+- All SQLite queries are parameterized; WAL mode (`Cache=Private`, `busy_timeout=5000`, `synchronous=NORMAL`) avoids read/write stalls.
+- API sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `256 KB` payload cap, per-client-IP ingest/read rate limiters, and an atomic `128`-subscriber SSE cap (`Interlocked.CompareExchange`, `HTTP 429` on saturation).
+- Anti-ghost retention prunes expired resolved `alert_events` while keeping the latest `Active`/`Acknowledged` event per `(rule_id, host_id)`.
+- Agent and desktop enforce `#![forbid(unsafe_code)]` and reject CRLF/control characters in endpoints.
+- Desktop CSV export escapes RFC-4180 fields and neutralizes formula injection prefixes (`=`, `+`, `-`, `@`).
+- Verified with `trufflehog` (`0` verified secrets).
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model.
 
@@ -87,22 +93,21 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model.
 ## Verification
 
 ```bash
-# Rust agent
-cargo test --manifest-path agent/syspulse-agent/Cargo.toml
-RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path agent/syspulse-agent/Cargo.toml --no-deps
-cargo build --release --manifest-path agent/syspulse-agent/Cargo.toml
-
 # .NET 9 backend
 dotnet build backend/SysPulse.sln -c Release
 dotnet test backend/SysPulse.sln -c Release
 
-# Next.js console
-npm --prefix web test
-npm --prefix web run build
+# Rust agent
+cd agent/syspulse-agent && cargo test && cargo build --release
 
-# Repository harness
+# Rust desktop app
+cd desktop && cargo test && cargo build --release
+
+# Docker Compose & harness
+docker compose config --quiet
 bash -n scripts/*.sh
 node scripts/harness-check.mjs
+trufflehog git file://. --only-verified --fail
 ```
 
 ## License

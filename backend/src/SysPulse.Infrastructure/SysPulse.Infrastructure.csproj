@@ -14,5 +14,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SysPulse.Domain\SysPulse.Domain.csproj" />
+    <ProjectReference Include="..\SysPulse.Application\SysPulse.Application.csproj" />
   </ItemGroup>
 </Project>

@@ -1,6 +1,6 @@
 # Architecture
 
-`syspulse` splits real-time Linux observability into three decoupled, single-responsibility layers designed for low overhead, deterministic contracts, and zero hidden magic.
+`syspulse` splits real-time Linux observability into three decoupled, single-responsibility layers with zero JavaScript/WebView runtime overhead.
 
 ```text
 +----------------------------------+
@@ -23,40 +23,62 @@
                  | X-Api-Key (env only)
                  v
 +----------------------------------+       +-----------------------------+
-|  SysPulse.Api (.NET 9 Minimal)   |------>|  SQLite WAL Repository      |
-|  - FixedTimeEquals API key auth  |       |  - journal_mode=WAL         |
-|  - Rate limiter & 256 KB cap     |       |  - Parameterized SQL        |
-|  - AlertEngine (Ok->Pending->    |       |  - Deterministic downsample |
-|    Firing->Resolved)             |       |  - Retention background job |
-|  - TelemetryBroadcaster (SSE)    |       +-----------------------------+
-+----------------+-----------------+
-                 | GET /api/v1/stream (SSE)
-                 | GET /api/v1/metrics/*, /alerts, /rules
+|  SysPulse.Api (.NET 9 Minimal)   |------>|  SysPulse.Application       |
+|  - FixedTimeEquals API key auth  |       |  - MediatR CQRS handlers    |
+|  - Fail-closed HTTP 503 writes   |       |  - FluentValidation pipe    |
+|  - Rate limiter & 256 KB cap     |       |  - AuditLoggingBehavior     |
+|  - Security response headers     |       +--------------+--------------+
++----------------------------------+                      |
+                                                          v
+                                           +-----------------------------+
+                                           |  SysPulse.Infrastructure    |
+                                           |  - SQLite WAL repository    |
+                                           |  - AlertEngine (stateful)   |
+                                           |  - TelemetryBroadcaster     |
+                                           |    (atomic SSE cap: 128)    |
+                                           |  - RetentionBackgroundSvc   |
+                                           +--------------+--------------+
+                                                          |
+                 GET /api/v1/stream (SSE)                 |
+                 REST (/hosts, /metrics/*, /alerts,       |
+                       /thresholds, /rules)               |
+                 +----------------------------------------+
                  v
 +----------------------------------+
-|  web (Next.js + TS + Tailwind)   |
-|  - Swiss industrial dark UI      |
-|  - Custom SVG charts             |
-|  - tabular-nums live metrics     |
-|  - Alert & rule console          |
+|  syspulse-desktop (Rust native)  |
+|  - eframe/egui + egui_plot       |
+|  - Zero WebView / zero Node.js   |
+|  - #![forbid(unsafe_code)]       |
+|  - Live SSE plots & per-core bar |
+|  - Alert Center (Ack / Resolve)  |
+|  - Configurable thresholds       |
+|  - JSON / RFC-4180 CSV export    |
 +----------------------------------+
 ```
 
+## Backend Clean Architecture Layers
+
+- **`SysPulse.Domain`**: pure models (`TelemetrySample`, `HostSummary`, `AlertRule`, `AlertEvent`, `AlertThresholds`), enums, metric catalog, and `ITelemetryRepository`. **Zero NuGet packages.**
+- **`SysPulse.Application`**: MediatR commands and queries, `CommandResult<T>`, `IAlertEngine`, `ITelemetryBroadcaster`, `ValidationBehavior` (FluentValidation), and `AuditLoggingBehavior`.
+- **`SysPulse.Infrastructure`**: `SqliteTelemetryRepository` (WAL mode, `Cache=Private`, `busy_timeout=5000`, `synchronous=NORMAL`, parameterized SQL, ID-only downsampling, anti-ghost retention), `AlertEngine`, `TelemetryBroadcaster`, and `RetentionBackgroundService`.
+- **`SysPulse.Api`**: thin Minimal API endpoints forwarding to MediatR `ISender`, pre-binding `ApiKeyEndpointFilter` (`FixedTimeEquals`, fail-closed `503`), per-IP rate limiting, security headers, `256 KB` body limit, and `GET /api/v1/stream` SSE endpoint.
+
 ## Data Flow & Timing
 
-1. **Snapshot Acquisition**: `syspulse-agent` takes a baseline reading of monotonic kernel counters (`/proc/stat`, `/proc/diskstats`, `/proc/net/dev`). On each tick (`interval_ms`, default `1000 ms`, bounded `250..60000 ms`), it computes non-negative deltas against the previous sample and combines them with instantaneous gauges (`/proc/meminfo`, `/proc/loadavg`, `/sys/class/hwmon`, `/sys/class/thermal`).
-2. **Offline Buffering**: If `POST /api/v1/ingest` fails (connection refused, timeout, or non-`2xx`), the serialized payload enters a bounded `VecDeque<String>` ring buffer (`default = 120` samples). On recovery, queued samples drain FIFO while respecting exponential backoff (`1s -> 2s -> 4s -> ... -> 30s`).
-3. **Ingestion & Storage**: `SysPulse.Api` authenticates a single `X-Api-Key` header in constant time, enforces per-client-IP rate limiting, body size (`256 KB`), and strict schema/enum bounds (`schema_version == 1`, finite non-negative rates, `timestamp_utc <= now + 5m`), persists the sample inside SQLite WAL mode (`journal_mode=WAL` set once at initialization) with composite index `(host_id, timestamp_utc)`, and broadcasts the snapshot through a bounded channel to up to `128` concurrent SSE clients.
-4. **Stateful Alert Evaluation**: `AlertEngine` tracks each `(host_id, rule_id)` pair independently:
-   - `Ok -> Pending` when threshold condition holds.
-   - `Pending -> Ok` if condition clears before `ForSeconds` elapses (absorbs brief spikes).
-   - `Pending -> Firing` once sustained duration reaches `ForSeconds` and cooldown permits; emits an `alert` event and stores a firing record.
-   - `Firing -> Resolved` when condition clears; emits a resolution event and starts cooldown.
-5. **Streaming UI**: The Next.js console hydrates initial history from `/api/v1/metrics/history`, then attaches to `/api/v1/stream` (`text/event-stream`). Each `telemetry` event appends smoothly to the bounded client series window; `: ping` heartbeats every `15s` keep intermediaries alive.
+1. **Snapshot Acquisition**: `syspulse-agent` reads monotonic kernel counters (`/proc/stat`, `/proc/diskstats`, `/proc/net/dev`) and instantaneous gauges (`/proc/meminfo`, `/proc/loadavg`, `/sys/class/hwmon`, `/sys/class/thermal`) on each tick (`interval_ms`, default `1000 ms`, bounded `250..60000 ms`).
+2. **Offline Buffering**: Failed ingest requests enter a bounded `VecDeque<String>` FIFO ring buffer (`default = 120` samples) and drain with exponential backoff (`1s -> 30s`).
+3. **CQRS Ingestion**: `POST /api/v1/ingest` validates `X-Api-Key` before JSON deserialization, dispatches `IngestTelemetryCommand` through `ValidationBehavior` and `AuditLoggingBehavior`, persists to SQLite WAL, fans out SSE `telemetry` events, evaluates alert rules, persists transitions, and fans out SSE `alert` events.
+4. **Stateful Alert Evaluation**: `AlertEngine` tracks each `(host_id, rule_id)` pair:
+   - `Ok -> Pending` when condition holds.
+   - `Pending -> Ok` if condition clears before `ForSeconds`.
+   - `Pending -> Active` once sustained duration reaches `ForSeconds` and cooldown allows.
+   - `Active -> Acknowledged` via `POST /api/v1/alerts/{id}/ack`.
+   - `Active|Acknowledged -> Resolved` automatically when condition clears or manually via `POST /api/v1/alerts/{id}/resolve`.
+5. **Native Desktop Console**: `syspulse-desktop` hydrates initial state via REST (`GET /health`, `/api/v1/hosts`, `/api/v1/metrics/history`, `/api/v1/alerts`, `/api/v1/thresholds`), then maintains a background reconnecting SSE thread pushing live `telemetry` and `alert` frames over an `mpsc` channel to the `egui` UI loop.
 
 ## Failure Isolation
 
 - **Sensor degradation**: Missing thermal zones or denied hwmon files never abort agent collection.
-- **Database contention**: SQLite enables `journal_mode=WAL` once on startup, with `Cache=Private`, `busy_timeout=5000`, and `synchronous=NORMAL` per connection. `GetHistoryAsync` downsamples row IDs before reading JSON payloads to minimize RAM usage on `6h` windows.
-- **Retention**: `RetentionBackgroundService` periodically deletes telemetry samples and expired resolved `alert_events` older than `SYSPULSE_RETENTION_HOURS` (default `24h`) while preserving still-active `Firing` alerts and avoiding ghost active-alert resurrection.
-- **Stale host detection**: UI marks the feed `Agent Stale` if no telemetry frame arrives within `5` seconds while the SSE stream remains open.
+- **Database contention**: SQLite enables `journal_mode=WAL` once on startup with `Cache=Private`, `busy_timeout=5000`, and `synchronous=NORMAL` per connection.
+- **Anti-ghost retention**: `RetentionBackgroundService` dispatches `PruneOldTelemetryCommand` every 15 minutes to purge expired samples and resolved `alert_events` while keeping the latest `Active`/`Acknowledged` event per `(rule_id, host_id)`.
+- **SSE saturation**: `TelemetryBroadcaster.TrySubscribe` enforces the `128`-subscriber cap atomically via `Interlocked.CompareExchange`, returning `HTTP 429` at capacity.

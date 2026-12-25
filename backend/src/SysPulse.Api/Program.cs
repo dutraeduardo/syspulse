@@ -1,15 +1,22 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
+using FluentValidation;
+using MediatR;
 using Microsoft.AspNetCore.RateLimiting;
 using SysPulse.Api.Contracts;
 using SysPulse.Api.Security;
-using SysPulse.Api.Streaming;
+using SysPulse.Application;
+using SysPulse.Application.Abstractions;
+using SysPulse.Application.Commands;
+using SysPulse.Application.Queries;
 using SysPulse.Domain.Alerts;
 using SysPulse.Domain.Interfaces;
 using SysPulse.Domain.Models;
+using SysPulse.Infrastructure.Alerts;
 using SysPulse.Infrastructure.Persistence;
 using SysPulse.Infrastructure.Services;
+using SysPulse.Infrastructure.Streaming;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -18,32 +25,10 @@ builder.WebHost.ConfigureKestrel(options =>
     options.Limits.MaxRequestBodySize = 256 * 1024;
 });
 
-var jsonOptions = new JsonSerializerOptions
-{
-    PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
-    Converters = { new JsonStringEnumConverter() }
-};
-
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
     options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower;
     options.SerializerOptions.Converters.Add(new JsonStringEnumConverter());
-});
-
-builder.Services.AddCors(options =>
-{
-    options.AddPolicy("SysPulseCors", policy =>
-    {
-        var raw = builder.Configuration["SYSPULSE_CORS_ORIGINS"]
-            ?? "http://127.0.0.1:3190,http://localhost:3190";
-        var origins = raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (origins.Length > 0)
-        {
-            policy.WithOrigins(origins)
-                .AllowAnyHeader()
-                .AllowAnyMethod();
-        }
-    });
 });
 
 builder.Services.AddRateLimiter(options =>
@@ -69,6 +54,8 @@ builder.Services.AddRateLimiter(options =>
             }));
 });
 
+builder.Services.AddSysPulseApplication();
+
 builder.Services.AddSingleton<ITelemetryRepository>(sp =>
 {
     var cfg = sp.GetRequiredService<IConfiguration>();
@@ -77,7 +64,9 @@ builder.Services.AddSingleton<ITelemetryRepository>(sp =>
     return new SqliteTelemetryRepository(path);
 });
 builder.Services.AddSingleton<AlertEngine>();
+builder.Services.AddSingleton<IAlertEngine>(sp => sp.GetRequiredService<AlertEngine>());
 builder.Services.AddSingleton<TelemetryBroadcaster>();
+builder.Services.AddSingleton<ITelemetryBroadcaster>(sp => sp.GetRequiredService<TelemetryBroadcaster>());
 builder.Services.AddSingleton(sp =>
 {
     var cfg = sp.GetRequiredService<IConfiguration>();
@@ -88,7 +77,7 @@ builder.Services.AddHostedService(sp =>
     var cfg = sp.GetRequiredService<IConfiguration>();
     var hours = int.TryParse(cfg["SYSPULSE_RETENTION_HOURS"], out var rh) ? rh : 24;
     return new RetentionBackgroundService(
-        sp.GetRequiredService<ITelemetryRepository>(),
+        sp.GetRequiredService<IServiceScopeFactory>(),
         hours,
         sp.GetRequiredService<ILogger<RetentionBackgroundService>>());
 });
@@ -112,7 +101,6 @@ app.Use(async (context, next) =>
     await next();
 });
 
-app.UseCors("SysPulseCors");
 app.UseRateLimiter();
 
 var apiKeyFilter = app.Services.GetRequiredService<ApiKeyEndpointFilter>();
@@ -126,7 +114,11 @@ app.Use(async (context, next) =>
     var isProtectedWrite =
         (HttpMethods.IsPost(method) && path.Equals("/api/v1/ingest", StringComparison.OrdinalIgnoreCase)) ||
         ((HttpMethods.IsPost(method) || HttpMethods.IsPut(method) || HttpMethods.IsDelete(method))
-            && path.StartsWithSegments("/api/v1/rules", StringComparison.OrdinalIgnoreCase));
+            && path.StartsWithSegments("/api/v1/rules", StringComparison.OrdinalIgnoreCase)) ||
+        (HttpMethods.IsPut(method) && path.Equals("/api/v1/thresholds", StringComparison.OrdinalIgnoreCase)) ||
+        (HttpMethods.IsPost(method) && path.StartsWithSegments("/api/v1/alerts", StringComparison.OrdinalIgnoreCase)
+            && (path.Value?.EndsWith("/ack", StringComparison.OrdinalIgnoreCase) == true
+                || path.Value?.EndsWith("/resolve", StringComparison.OrdinalIgnoreCase) == true));
 
     if (isProtectedWrite)
     {
@@ -141,9 +133,24 @@ app.Use(async (context, next) =>
     await next();
 });
 
-app.MapGet("/health", async (ITelemetryRepository repository, CancellationToken ct) =>
+// Convert FluentValidation pipeline failures to deterministic HTTP 400 responses.
+app.Use(async (context, next) =>
 {
-    var health = await repository.GetHealthAsync(ct);
+    try
+    {
+        await next();
+    }
+    catch (ValidationException ex)
+    {
+        var message = ex.Errors.FirstOrDefault()?.ErrorMessage ?? "validation failed";
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await context.Response.WriteAsJsonAsync(new { error = message });
+    }
+});
+
+app.MapGet("/health", async (ISender sender, CancellationToken ct) =>
+{
+    var health = await sender.Send(new GetHealthQuery(), ct);
     var agentStatus = health.LastSampleUtc switch
     {
         null => "waiting",
@@ -163,37 +170,13 @@ app.MapGet("/health", async (ITelemetryRepository repository, CancellationToken 
 
 app.MapPost("/api/v1/ingest", async (
     TelemetrySample sample,
-    ITelemetryRepository repository,
-    AlertEngine alertEngine,
-    TelemetryBroadcaster broadcaster,
+    ISender sender,
     CancellationToken ct) =>
 {
-    var validationError = ValidateSample(sample);
-    if (validationError is not null)
-    {
-        return Results.BadRequest(new { error = validationError });
-    }
-
-    await repository.SaveSampleAsync(sample, ct);
-    broadcaster.Publish(new SseMessage(
-        "telemetry",
-        sample.Host.HostId,
-        JsonSerializer.Serialize(sample, jsonOptions)));
-
-    var rules = await repository.GetRulesAsync(ct);
-    var emittedAlerts = alertEngine.Evaluate(sample, rules);
-    foreach (var alert in emittedAlerts)
-    {
-        await repository.SaveAlertEventAsync(alert, ct);
-        broadcaster.Publish(new SseMessage(
-            "alert",
-            alert.HostId,
-            JsonSerializer.Serialize(alert, jsonOptions)));
-    }
-
+    var result = await sender.Send(new IngestTelemetryCommand(sample), ct);
     return Results.Accepted(
-        $"/api/v1/metrics/latest?hostId={Uri.EscapeDataString(sample.Host.HostId)}",
-        new IngestResponse { Accepted = true, AlertsEmitted = emittedAlerts.Count });
+        $"/api/v1/metrics/latest?hostId={Uri.EscapeDataString(result.HostId)}",
+        new IngestResponse { Accepted = result.Accepted, AlertsEmitted = result.AlertsEmitted });
 })
 .AddEndpointFilter(apiKeyFilter)
 .RequireRateLimiting("ingest");
@@ -264,12 +247,16 @@ app.MapGet("/api/v1/stream", async (
     }
 });
 
+app.MapGet("/api/v1/hosts", async (ISender sender, CancellationToken ct) =>
+    Results.Ok(await sender.Send(new GetHostsQuery(), ct)))
+.RequireRateLimiting("read");
+
 app.MapGet("/api/v1/metrics/latest", async (
-    ITelemetryRepository repository,
+    ISender sender,
     string? hostId,
     CancellationToken ct) =>
 {
-    var sample = await repository.GetLatestSampleAsync(hostId, ct);
+    var sample = await sender.Send(new GetLatestMetricsQuery(hostId), ct);
     return sample is null
         ? Results.NotFound(new { error = "no telemetry samples ingested yet" })
         : Results.Ok(sample);
@@ -277,70 +264,99 @@ app.MapGet("/api/v1/metrics/latest", async (
 .RequireRateLimiting("read");
 
 app.MapGet("/api/v1/metrics/history", async (
-    ITelemetryRepository repository,
+    ISender sender,
     string? window,
     int? maxPoints,
     string? hostId,
     CancellationToken ct) =>
-{
-    var duration = window?.Trim().ToLowerInvariant() switch
-    {
-        "15m" => TimeSpan.FromMinutes(15),
-        "1h" => TimeSpan.FromHours(1),
-        "6h" => TimeSpan.FromHours(6),
-        _ => TimeSpan.FromMinutes(5)
-    };
-    var since = DateTimeOffset.UtcNow - duration;
-    var points = Math.Clamp(maxPoints ?? 180, 1, 1000);
-    var history = await repository.GetHistoryAsync(since, points, hostId, ct);
-    return Results.Ok(history);
-})
+    Results.Ok(await sender.Send(new GetMetricsHistoryQuery(window, maxPoints, hostId), ct)))
 .RequireRateLimiting("read");
 
 app.MapGet("/api/v1/alerts", async (
-    ITelemetryRepository repository,
+    ISender sender,
     string? status,
     int? limit,
     CancellationToken ct) =>
-{
-    var activeOnly = string.Equals(status, "active", StringComparison.OrdinalIgnoreCase);
-    var alerts = await repository.GetAlertsAsync(activeOnly, Math.Clamp(limit ?? 50, 1, 500), ct);
-    return Results.Ok(alerts);
-})
+    Results.Ok(await sender.Send(new GetAlertsQuery(status, limit), ct)))
 .RequireRateLimiting("read");
 
-app.MapGet("/api/v1/rules", async (ITelemetryRepository repository, CancellationToken ct) =>
+app.MapPost("/api/v1/alerts/{id}/ack", async (
+    string id,
+    AcknowledgeAlertRequest? request,
+    ISender sender,
+    CancellationToken ct) =>
 {
-    var rules = await repository.GetRulesAsync(ct);
-    return Results.Ok(rules);
+    var result = await sender.Send(new AcknowledgeAlertCommand(id, request?.AcknowledgedBy), ct);
+    return result.Status switch
+    {
+        CommandStatus.Ok => Results.Ok(result.Value),
+        CommandStatus.NotFound => Results.NotFound(new { error = result.Error }),
+        CommandStatus.Conflict => Results.Conflict(new { error = result.Error }),
+        _ => Results.BadRequest(new { error = result.Error })
+    };
 })
+.AddEndpointFilter(apiKeyFilter)
+.RequireRateLimiting("ingest");
+
+app.MapPost("/api/v1/alerts/{id}/resolve", async (
+    string id,
+    ISender sender,
+    CancellationToken ct) =>
+{
+    var result = await sender.Send(new ResolveAlertCommand(id), ct);
+    return result.Status switch
+    {
+        CommandStatus.Ok => Results.Ok(result.Value),
+        CommandStatus.NotFound => Results.NotFound(new { error = result.Error }),
+        _ => Results.BadRequest(new { error = result.Error })
+    };
+})
+.AddEndpointFilter(apiKeyFilter)
+.RequireRateLimiting("ingest");
+
+app.MapGet("/api/v1/thresholds", async (ISender sender, CancellationToken ct) =>
+    Results.Ok(await sender.Send(new GetAlertThresholdsQuery(), ct)))
+.RequireRateLimiting("read");
+
+app.MapPut("/api/v1/thresholds", async (
+    UpdateThresholdsRequest request,
+    ISender sender,
+    CancellationToken ct) =>
+{
+    var updated = await sender.Send(
+        new UpdateAlertThresholdsCommand(new AlertThresholds
+        {
+            CpuPercent = request.CpuPercent,
+            MemoryPercent = request.MemoryPercent,
+            TempCelsius = request.TempCelsius,
+            DiskPercent = request.DiskPercent
+        }),
+        ct);
+    return Results.Ok(updated);
+})
+.AddEndpointFilter(apiKeyFilter)
+.RequireRateLimiting("ingest");
+
+app.MapGet("/api/v1/rules", async (ISender sender, CancellationToken ct) =>
+    Results.Ok(await sender.Send(new GetAlertRulesQuery(), ct)))
 .RequireRateLimiting("read");
 
 app.MapPost("/api/v1/rules", async (
     UpsertRuleRequest request,
-    ITelemetryRepository repository,
+    ISender sender,
     CancellationToken ct) =>
 {
-    var validationError = ValidateRuleRequest(request);
-    if (validationError is not null)
-    {
-        return Results.BadRequest(new { error = validationError });
-    }
-
-    var rule = new AlertRule
-    {
-        Id = $"rule-{Guid.NewGuid():N}"[..17],
-        Name = request.Name.Trim(),
-        Metric = request.Metric.Trim(),
-        Operator = request.Operator,
-        Threshold = request.Threshold,
-        Severity = request.Severity,
-        ForSeconds = request.ForSeconds,
-        CooldownSeconds = request.CooldownSeconds,
-        Enabled = request.Enabled
-    };
-
-    await repository.UpsertRuleAsync(rule, ct);
+    var rule = await sender.Send(
+        new CreateAlertRuleCommand(new RuleDefinition(
+            request.Name,
+            request.Metric,
+            request.Operator,
+            request.Threshold,
+            request.Severity,
+            request.ForSeconds,
+            request.CooldownSeconds,
+            request.Enabled)),
+        ct);
     return Results.Created($"/api/v1/rules/{rule.Id}", rule);
 })
 .AddEndpointFilter(apiKeyFilter)
@@ -349,163 +365,43 @@ app.MapPost("/api/v1/rules", async (
 app.MapPut("/api/v1/rules/{id}", async (
     string id,
     UpsertRuleRequest request,
-    ITelemetryRepository repository,
-    AlertEngine alertEngine,
+    ISender sender,
     CancellationToken ct) =>
 {
-    var validationError = ValidateRuleRequest(request);
-    if (validationError is not null)
-    {
-        return Results.BadRequest(new { error = validationError });
-    }
-
-    var existing = await repository.GetRuleByIdAsync(id, ct);
-    if (existing is null)
-    {
-        return Results.NotFound(new { error = "rule not found" });
-    }
-
-    var updated = new AlertRule
-    {
-        Id = existing.Id,
-        Name = request.Name.Trim(),
-        Metric = request.Metric.Trim(),
-        Operator = request.Operator,
-        Threshold = request.Threshold,
-        Severity = request.Severity,
-        ForSeconds = request.ForSeconds,
-        CooldownSeconds = request.CooldownSeconds,
-        Enabled = request.Enabled
-    };
-
-    await repository.UpsertRuleAsync(updated, ct);
-    if (existing.Metric != updated.Metric
-        || existing.Operator != updated.Operator
-        || Math.Abs(existing.Threshold - updated.Threshold) > double.Epsilon
-        || existing.Enabled != updated.Enabled)
-    {
-        alertEngine.ForgetRule(updated.Id);
-    }
-    return Results.Ok(updated);
+    var result = await sender.Send(
+        new UpdateAlertRuleCommand(
+            id,
+            new RuleDefinition(
+                request.Name,
+                request.Metric,
+                request.Operator,
+                request.Threshold,
+                request.Severity,
+                request.ForSeconds,
+                request.CooldownSeconds,
+                request.Enabled)),
+        ct);
+    return result.Status == CommandStatus.Ok
+        ? Results.Ok(result.Value)
+        : Results.NotFound(new { error = result.Error });
 })
 .AddEndpointFilter(apiKeyFilter)
 .RequireRateLimiting("ingest");
 
 app.MapDelete("/api/v1/rules/{id}", async (
     string id,
-    ITelemetryRepository repository,
-    AlertEngine alertEngine,
+    ISender sender,
     CancellationToken ct) =>
 {
-    var deleted = await repository.DeleteRuleAsync(id, ct);
-    if (!deleted)
-    {
-        return Results.NotFound(new { error = "rule not found" });
-    }
-
-    alertEngine.ForgetRule(id);
-    return Results.NoContent();
+    var result = await sender.Send(new DeleteAlertRuleCommand(id), ct);
+    return result.Status == CommandStatus.Ok
+        ? Results.NoContent()
+        : Results.NotFound(new { error = result.Error });
 })
 .AddEndpointFilter(apiKeyFilter)
 .RequireRateLimiting("ingest");
 
 app.Run();
-
-static string? ValidateSample(TelemetrySample sample)
-{
-    if (sample.SchemaVersion != 1)
-    {
-        return "unsupported schema_version (expected 1)";
-    }
-    if (sample.Host is null || sample.Cpu is null || sample.Memory is null || sample.Load is null
-        || sample.Disks is null || sample.Networks is null || sample.Thermals is null)
-    {
-        return "telemetry sections must not be null";
-    }
-    if (sample.TimestampUtc > DateTimeOffset.UtcNow.AddMinutes(5))
-    {
-        return "timestamp_utc cannot be more than 5 minutes in the future";
-    }
-    if (string.IsNullOrWhiteSpace(sample.Host.HostId) || sample.Host.HostId.Length > 128)
-    {
-        return "invalid host.host_id";
-    }
-    if (sample.Host.Hostname is null || sample.Host.KernelRelease is null
-        || sample.Host.Hostname.Length > 255 || sample.Host.KernelRelease.Length > 128)
-    {
-        return "host metadata exceeds maximum length";
-    }
-    if (!double.IsFinite(sample.Cpu.TotalPercent) || sample.Cpu.TotalPercent < 0 || sample.Cpu.TotalPercent > 100.01)
-    {
-        return "invalid cpu.total_percent";
-    }
-    if (!double.IsFinite(sample.Memory.UsedPercent) || sample.Memory.UsedPercent < 0 || sample.Memory.UsedPercent > 100.01)
-    {
-        return "invalid memory.used_percent";
-    }
-    if (!double.IsFinite(sample.Load.OneMin) || sample.Load.OneMin < 0)
-    {
-        return "invalid load.one_min";
-    }
-    if (sample.Cpu.Cores is null || sample.Cpu.Cores.Count > 512
-        || sample.Disks.Count > 128 || sample.Networks.Count > 128 || sample.Thermals.Count > 256)
-    {
-        return "telemetry collection exceeds maximum allowed cardinality";
-    }
-    if (sample.Cpu.Cores.Any(c => c is null || !double.IsFinite(c.TotalPercent)
-            || c.TotalPercent < 0 || c.TotalPercent > 100.01))
-    {
-        return "invalid cpu core metric";
-    }
-    if (sample.Disks.Any(d => d is null || !double.IsFinite(d.ReadBytesPerSec) || d.ReadBytesPerSec < 0
-            || !double.IsFinite(d.WriteBytesPerSec) || d.WriteBytesPerSec < 0))
-    {
-        return "invalid disk throughput metric";
-    }
-    if (sample.Networks.Any(n => n is null || !double.IsFinite(n.RxBytesPerSec) || n.RxBytesPerSec < 0
-            || !double.IsFinite(n.TxBytesPerSec) || n.TxBytesPerSec < 0))
-    {
-        return "invalid network throughput metric";
-    }
-    if (sample.Thermals.Any(t => t is null || !double.IsFinite(t.TempCelsius)))
-    {
-        return "invalid thermal sensor metric";
-    }
-    return null;
-}
-
-static string? ValidateRuleRequest(UpsertRuleRequest request)
-{
-    if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Trim().Length > 120)
-    {
-        return "rule name must be between 1 and 120 characters";
-    }
-    if (request.Metric is null || !AlertEngine.SupportedMetrics.Contains(request.Metric.Trim()))
-    {
-        return $"unsupported metric '{request.Metric}'";
-    }
-    if (!Enum.IsDefined(request.Operator))
-    {
-        return "invalid alert operator";
-    }
-    if (!Enum.IsDefined(request.Severity))
-    {
-        return "invalid alert severity";
-    }
-    if (!double.IsFinite(request.Threshold))
-    {
-        return "threshold must be a finite number";
-    }
-    if (request.ForSeconds < 0 || request.ForSeconds > 86400)
-    {
-        return "for_seconds must be between 0 and 86400";
-    }
-    if (request.CooldownSeconds < 0 || request.CooldownSeconds > 86400)
-    {
-        return "cooldown_seconds must be between 0 and 86400";
-    }
-    return null;
-}
 
 /// <summary>
 /// Public entry point marker enabling <c>WebApplicationFactory&lt;Program&gt;</c> integration tests.

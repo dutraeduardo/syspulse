@@ -12,7 +12,8 @@ internal static class TestSamples
         double tempCelsius = 52.0,
         double load1m = 1.2,
         double diskWriteBps = 1024 * 1024,
-        double netRxBps = 512 * 1024)
+        double netRxBps = 512 * 1024,
+        double? diskUsedPercent = 42.5)
     {
         return new TelemetrySample
         {
@@ -70,7 +71,8 @@ internal static class TestSamples
             Thermals =
             [
                 new ThermalMetric { Label = "k10temp/Tctl", TempCelsius = tempCelsius }
-            ]
+            ],
+            DiskUsedPercent = diskUsedPercent
         };
     }
 }

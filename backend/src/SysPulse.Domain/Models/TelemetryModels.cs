@@ -31,6 +31,36 @@ public sealed record TelemetrySample
 
     /// <summary>Available thermal sensor readings in degrees Celsius.</summary>
     public required IReadOnlyList<ThermalMetric> Thermals { get; init; }
+
+    /// <summary>Optional root filesystem utilization percentage (0..100).</summary>
+    public double? DiskUsedPercent { get; init; }
+}
+
+/// <summary>
+/// Summary of a host known to the telemetry store.
+/// </summary>
+public sealed record HostSummary
+{
+    /// <summary>Stable host identifier.</summary>
+    public required string HostId { get; init; }
+
+    /// <summary>Reported OS hostname.</summary>
+    public required string Hostname { get; init; }
+
+    /// <summary>Linux kernel release string.</summary>
+    public required string KernelRelease { get; init; }
+
+    /// <summary>Logical CPU core count.</summary>
+    public required int CpuCount { get; init; }
+
+    /// <summary>Last observed uptime in seconds.</summary>
+    public required double UptimeSeconds { get; init; }
+
+    /// <summary>UTC timestamp of the most recent telemetry sample for this host.</summary>
+    public required DateTimeOffset LastSeenUtc { get; init; }
+
+    /// <summary>Whether the host reported within the last 5 seconds.</summary>
+    public required bool IsLive { get; init; }
 }
 
 /// <summary>

@@ -11,14 +11,14 @@
     { "id": "AC-08", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/AlertEngineTests.cs" },
     { "id": "AC-09", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/SqliteTelemetryRepositoryTests.cs" },
     { "id": "AC-10", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/ApiIntegrationTests.cs" },
-    { "id": "AC-11", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/ApiIntegrationTests.cs" },
-    { "id": "AC-12", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/src/lib/__tests__/telemetry.test.ts" },
-    { "id": "AC-13", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/src/lib/__tests__/telemetry.test.ts" },
-    { "id": "AC-14", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/src/lib/__tests__/telemetry.test.ts" },
-    { "id": "AC-15", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/package.json#build" },
+    { "id": "AC-11", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/CqrsHandlersTests.cs" },
+    { "id": "AC-12", "spec": "specs/003-rust-desktop-console.spec.md", "test": "desktop/src/config.rs::tests::validates_urls_and_strips_trailing_slash" },
+    { "id": "AC-13", "spec": "specs/003-rust-desktop-console.spec.md", "test": "desktop/src/client.rs::tests::sse_parser_handles_heartbeats_events_and_multiline_data" },
+    { "id": "AC-14", "spec": "specs/003-rust-desktop-console.spec.md", "test": "desktop/src/state.rs::tests::upsert_alert_replaces_existing_and_counts_active" },
+    { "id": "AC-15", "spec": "specs/003-rust-desktop-console.spec.md", "test": "desktop/src/export.rs::tests::exports_samples_as_valid_json_and_csv" },
     { "id": "AC-16", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "scripts/harness-check.mjs" },
     { "id": "AC-17", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "bash -n scripts/*.sh" },
     { "id": "AC-18", "spec": "specs/004-security-docker-and-ci.spec.md", "test": ".github/workflows/ci.yml" },
-    { "id": "AC-19", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "trufflehog filesystem scan" }
+    { "id": "AC-19", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "trufflehog git file://. --only-verified --fail" }
   ]
 }

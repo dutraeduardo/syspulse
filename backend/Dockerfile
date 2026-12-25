@@ -4,6 +4,7 @@ FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build
 WORKDIR /src
 COPY SysPulse.sln ./
 COPY src/SysPulse.Domain/SysPulse.Domain.csproj src/SysPulse.Domain/
+COPY src/SysPulse.Application/SysPulse.Application.csproj src/SysPulse.Application/
 COPY src/SysPulse.Infrastructure/SysPulse.Infrastructure.csproj src/SysPulse.Infrastructure/
 COPY src/SysPulse.Api/SysPulse.Api.csproj src/SysPulse.Api/
 COPY tests/SysPulse.Tests/SysPulse.Tests.csproj tests/SysPulse.Tests/
