@@ -1,0 +1,581 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Microsoft.Data.Sqlite;
+using SysPulse.Domain.Alerts;
+using SysPulse.Domain.Interfaces;
+using SysPulse.Domain.Models;
+
+namespace SysPulse.Infrastructure.Persistence;
+
+/// <summary>
+/// SQLite WAL-mode repository storing telemetry samples, alert rules, and alert events.
+/// All SQL commands use strictly bound parameters.
+/// </summary>
+public sealed class SqliteTelemetryRepository : ITelemetryRepository
+{
+    private readonly string _connectionString;
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    /// <summary>
+    /// Creates a repository backed by the SQLite database file at <paramref name="databasePath"/>.
+    /// </summary>
+    /// <param name="databasePath">Filesystem path to the SQLite database.</param>
+    public SqliteTelemetryRepository(string databasePath)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(databasePath));
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var builder = new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath,
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared,
+            Pooling = true
+        };
+        _connectionString = builder.ToString();
+    }
+
+    /// <inheritdoc />
+    public async Task InitializeAsync(CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+
+            const string ddl = """
+                CREATE TABLE IF NOT EXISTS telemetry_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    host_id TEXT NOT NULL,
+                    timestamp_utc TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_telemetry_host_ts
+                    ON telemetry_samples (host_id, timestamp_utc DESC);
+                CREATE INDEX IF NOT EXISTS idx_telemetry_ts
+                    ON telemetry_samples (timestamp_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS alert_rules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    threshold REAL NOT NULL,
+                    severity TEXT NOT NULL,
+                    for_seconds INTEGER NOT NULL,
+                    cooldown_seconds INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS alert_events (
+                    id TEXT PRIMARY KEY,
+                    rule_id TEXT NOT NULL,
+                    rule_name TEXT NOT NULL,
+                    host_id TEXT NOT NULL,
+                    metric TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    observed_value REAL NOT NULL,
+                    threshold REAL NOT NULL,
+                    timestamp_utc TEXT NOT NULL,
+                    message TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_alerts_ts
+                    ON alert_events (timestamp_utc DESC);
+                CREATE INDEX IF NOT EXISTS idx_alerts_rule_host_ts
+                    ON alert_events (rule_id, host_id, timestamp_utc DESC);
+                """;
+
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = ddl;
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+
+            await using var countCmd = conn.CreateCommand();
+            countCmd.CommandText = "SELECT COUNT(1) FROM alert_rules;";
+            var ruleCount = Convert.ToInt64(await countCmd.ExecuteScalarAsync(cancellationToken));
+            if (ruleCount == 0)
+            {
+                foreach (var rule in BuildDefaultRules())
+                {
+                    await UpsertRuleInternalAsync(conn, rule, cancellationToken);
+                }
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Returns the active SQLite journal mode (for diagnostics and verification tests).
+    /// </summary>
+    public async Task<string> GetJournalModeAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode;";
+        var result = await cmd.ExecuteScalarAsync(cancellationToken);
+        return Convert.ToString(result) ?? "unknown";
+    }
+
+    /// <inheritdoc />
+    public async Task SaveSampleAsync(TelemetrySample sample, CancellationToken cancellationToken = default)
+    {
+        var json = JsonSerializer.Serialize(sample, JsonOptions);
+        var ts = sample.TimestampUtc.UtcDateTime.ToString("O");
+
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO telemetry_samples (host_id, timestamp_utc, payload_json)
+                VALUES ($hostId, $ts, $payload);
+                """;
+            cmd.Parameters.AddWithValue("$hostId", sample.Host.HostId);
+            cmd.Parameters.AddWithValue("$ts", ts);
+            cmd.Parameters.AddWithValue("$payload", json);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<TelemetrySample?> GetLatestSampleAsync(string? hostId = null, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+
+        if (string.IsNullOrWhiteSpace(hostId))
+        {
+            cmd.CommandText = """
+                SELECT payload_json
+                FROM telemetry_samples
+                ORDER BY timestamp_utc DESC, id DESC
+                LIMIT 1;
+                """;
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT payload_json
+                FROM telemetry_samples
+                WHERE host_id = $hostId
+                ORDER BY timestamp_utc DESC, id DESC
+                LIMIT 1;
+                """;
+            cmd.Parameters.AddWithValue("$hostId", hostId);
+        }
+
+        var raw = await cmd.ExecuteScalarAsync(cancellationToken) as string;
+        return raw is null ? null : JsonSerializer.Deserialize<TelemetrySample>(raw, JsonOptions);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<TelemetrySample>> GetHistoryAsync(
+        DateTimeOffset sinceUtc,
+        int maxPoints,
+        string? hostId = null,
+        CancellationToken cancellationToken = default)
+    {
+        var limitPoints = Math.Clamp(maxPoints, 1, 1000);
+        var sinceIso = sinceUtc.UtcDateTime.ToString("O");
+        var all = new List<TelemetrySample>();
+
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+
+        if (string.IsNullOrWhiteSpace(hostId))
+        {
+            cmd.CommandText = """
+                SELECT payload_json
+                FROM telemetry_samples
+                WHERE timestamp_utc >= $since
+                ORDER BY timestamp_utc ASC, id ASC;
+                """;
+        }
+        else
+        {
+            cmd.CommandText = """
+                SELECT payload_json
+                FROM telemetry_samples
+                WHERE host_id = $hostId AND timestamp_utc >= $since
+                ORDER BY timestamp_utc ASC, id ASC;
+                """;
+            cmd.Parameters.AddWithValue("$hostId", hostId);
+        }
+        cmd.Parameters.AddWithValue("$since", sinceIso);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var payload = reader.GetString(0);
+            var sample = JsonSerializer.Deserialize<TelemetrySample>(payload, JsonOptions);
+            if (sample is not null)
+            {
+                all.Add(sample);
+            }
+        }
+
+        return Downsample(all, limitPoints);
+    }
+
+    /// <inheritdoc />
+    public async Task SaveAlertEventAsync(AlertEvent alertEvent, CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO alert_events (
+                    id, rule_id, rule_name, host_id, metric, severity, status,
+                    observed_value, threshold, timestamp_utc, message
+                ) VALUES (
+                    $id, $ruleId, $ruleName, $hostId, $metric, $severity, $status,
+                    $observed, $threshold, $ts, $message
+                );
+                """;
+            cmd.Parameters.AddWithValue("$id", alertEvent.Id);
+            cmd.Parameters.AddWithValue("$ruleId", alertEvent.RuleId);
+            cmd.Parameters.AddWithValue("$ruleName", alertEvent.RuleName);
+            cmd.Parameters.AddWithValue("$hostId", alertEvent.HostId);
+            cmd.Parameters.AddWithValue("$metric", alertEvent.Metric);
+            cmd.Parameters.AddWithValue("$severity", alertEvent.Severity.ToString());
+            cmd.Parameters.AddWithValue("$status", alertEvent.Status.ToString());
+            cmd.Parameters.AddWithValue("$observed", alertEvent.ObservedValue);
+            cmd.Parameters.AddWithValue("$threshold", alertEvent.Threshold);
+            cmd.Parameters.AddWithValue("$ts", alertEvent.TimestampUtc.UtcDateTime.ToString("O"));
+            cmd.Parameters.AddWithValue("$message", alertEvent.Message);
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertEvent>> GetAlertsAsync(
+        bool activeOnly,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        var capped = Math.Clamp(limit, 1, 500);
+        var list = new List<AlertEvent>();
+
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = activeOnly
+            ? """
+                WITH ranked AS (
+                    SELECT id, rule_id, rule_name, host_id, metric, severity, status,
+                           observed_value, threshold, timestamp_utc, message,
+                           ROW_NUMBER() OVER (PARTITION BY rule_id, host_id ORDER BY timestamp_utc DESC, rowid DESC) AS rn
+                    FROM alert_events
+                )
+                SELECT id, rule_id, rule_name, host_id, metric, severity, status,
+                       observed_value, threshold, timestamp_utc, message
+                FROM ranked
+                WHERE rn = 1 AND status = 'Firing'
+                ORDER BY timestamp_utc DESC
+                LIMIT $limit;
+                """
+            : """
+                SELECT id, rule_id, rule_name, host_id, metric, severity, status,
+                       observed_value, threshold, timestamp_utc, message
+                FROM alert_events
+                ORDER BY timestamp_utc DESC, rowid DESC
+                LIMIT $limit;
+                """;
+        cmd.Parameters.AddWithValue("$limit", capped);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            list.Add(new AlertEvent
+            {
+                Id = reader.GetString(0),
+                RuleId = reader.GetString(1),
+                RuleName = reader.GetString(2),
+                HostId = reader.GetString(3),
+                Metric = reader.GetString(4),
+                Severity = Enum.Parse<AlertSeverity>(reader.GetString(5)),
+                Status = Enum.Parse<AlertState>(reader.GetString(6)),
+                ObservedValue = reader.GetDouble(7),
+                Threshold = reader.GetDouble(8),
+                TimestampUtc = DateTimeOffset.Parse(reader.GetString(9)),
+                Message = reader.GetString(10)
+            });
+        }
+
+        return list;
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<AlertRule>> GetRulesAsync(CancellationToken cancellationToken = default)
+    {
+        var rules = new List<AlertRule>();
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, name, metric, operator, threshold, severity, for_seconds, cooldown_seconds, enabled
+            FROM alert_rules
+            ORDER BY name ASC, id ASC;
+            """;
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rules.Add(ReadRule(reader));
+        }
+        return rules;
+    }
+
+    /// <inheritdoc />
+    public async Task<AlertRule?> GetRuleByIdAsync(string id, CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT id, name, metric, operator, threshold, severity, for_seconds, cooldown_seconds, enabled
+            FROM alert_rules
+            WHERE id = $id
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("$id", id);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadRule(reader) : null;
+    }
+
+    /// <inheritdoc />
+    public async Task UpsertRuleAsync(AlertRule rule, CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+            await UpsertRuleInternalAsync(conn, rule, cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> DeleteRuleAsync(string id, CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM alert_rules WHERE id = $id;";
+            cmd.Parameters.AddWithValue("$id", id);
+            var affected = await cmd.ExecuteNonQueryAsync(cancellationToken);
+            return affected > 0;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<int> PurgeSamplesOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM telemetry_samples WHERE timestamp_utc < $cutoff;";
+            cmd.Parameters.AddWithValue("$cutoff", cutoffUtc.UtcDateTime.ToString("O"));
+            return await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<RepositoryHealth> GetHealthAsync(CancellationToken cancellationToken = default)
+    {
+        await using var conn = await OpenConnectionAsync(cancellationToken);
+        var activeSince = DateTimeOffset.UtcNow.AddMinutes(-5).UtcDateTime.ToString("O");
+
+        await using var activeCmd = conn.CreateCommand();
+        activeCmd.CommandText = """
+            SELECT COUNT(DISTINCT host_id)
+            FROM telemetry_samples
+            WHERE timestamp_utc >= $activeSince;
+            """;
+        activeCmd.Parameters.AddWithValue("$activeSince", activeSince);
+        var activeHosts = Convert.ToInt32(await activeCmd.ExecuteScalarAsync(cancellationToken));
+
+        await using var lastCmd = conn.CreateCommand();
+        lastCmd.CommandText = "SELECT MAX(timestamp_utc) FROM telemetry_samples;";
+        var lastRaw = await lastCmd.ExecuteScalarAsync(cancellationToken) as string;
+        DateTimeOffset? lastTs = !string.IsNullOrEmpty(lastRaw) && DateTimeOffset.TryParse(lastRaw, out var parsed)
+            ? parsed
+            : null;
+
+        return new RepositoryHealth
+        {
+            Database = "ok",
+            ActiveHosts = activeHosts,
+            LastSampleUtc = lastTs
+        };
+    }
+
+    /// <summary>
+    /// Deterministically reduces a sorted time series to at most <paramref name="maxPoints"/>
+    /// while preserving both the earliest and latest observations.
+    /// </summary>
+    public static IReadOnlyList<TelemetrySample> Downsample(IReadOnlyList<TelemetrySample> samples, int maxPoints)
+    {
+        if (samples.Count <= maxPoints || maxPoints <= 1)
+        {
+            return maxPoints == 1 && samples.Count > 1 ? [samples[^1]] : samples;
+        }
+
+        var result = new List<TelemetrySample>(maxPoints);
+        var step = (double)(samples.Count - 1) / (maxPoints - 1);
+        for (var i = 0; i < maxPoints; i++)
+        {
+            var idx = (int)Math.Round(i * step);
+            idx = Math.Clamp(idx, 0, samples.Count - 1);
+            result.Add(samples[idx]);
+        }
+        return result;
+    }
+
+    private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken)
+    {
+        var conn = new SqliteConnection(_connectionString);
+        await conn.OpenAsync(cancellationToken);
+
+        await using var pragma = conn.CreateCommand();
+        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
+        await pragma.ExecuteNonQueryAsync(cancellationToken);
+
+        return conn;
+    }
+
+    private static async Task UpsertRuleInternalAsync(
+        SqliteConnection conn,
+        AlertRule rule,
+        CancellationToken cancellationToken)
+    {
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO alert_rules (
+                id, name, metric, operator, threshold, severity, for_seconds, cooldown_seconds, enabled
+            ) VALUES (
+                $id, $name, $metric, $op, $threshold, $severity, $forSec, $cooldownSec, $enabled
+            )
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                metric = excluded.metric,
+                operator = excluded.operator,
+                threshold = excluded.threshold,
+                severity = excluded.severity,
+                for_seconds = excluded.for_seconds,
+                cooldown_seconds = excluded.cooldown_seconds,
+                enabled = excluded.enabled;
+            """;
+        cmd.Parameters.AddWithValue("$id", rule.Id);
+        cmd.Parameters.AddWithValue("$name", rule.Name);
+        cmd.Parameters.AddWithValue("$metric", rule.Metric);
+        cmd.Parameters.AddWithValue("$op", rule.Operator.ToString());
+        cmd.Parameters.AddWithValue("$threshold", rule.Threshold);
+        cmd.Parameters.AddWithValue("$severity", rule.Severity.ToString());
+        cmd.Parameters.AddWithValue("$forSec", rule.ForSeconds);
+        cmd.Parameters.AddWithValue("$cooldownSec", rule.CooldownSeconds);
+        cmd.Parameters.AddWithValue("$enabled", rule.Enabled ? 1 : 0);
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static AlertRule ReadRule(SqliteDataReader reader) => new()
+    {
+        Id = reader.GetString(0),
+        Name = reader.GetString(1),
+        Metric = reader.GetString(2),
+        Operator = Enum.Parse<AlertOperator>(reader.GetString(3)),
+        Threshold = reader.GetDouble(4),
+        Severity = Enum.Parse<AlertSeverity>(reader.GetString(5)),
+        ForSeconds = reader.GetInt32(6),
+        CooldownSeconds = reader.GetInt32(7),
+        Enabled = reader.GetInt32(8) != 0
+    };
+
+    private static IReadOnlyList<AlertRule> BuildDefaultRules() =>
+    [
+        new AlertRule
+        {
+            Id = "default-cpu-high",
+            Name = "High CPU Utilization",
+            Metric = "cpu.total_percent",
+            Operator = AlertOperator.Gt,
+            Threshold = 85.0,
+            Severity = AlertSeverity.Warning,
+            ForSeconds = 15,
+            CooldownSeconds = 60,
+            Enabled = true
+        },
+        new AlertRule
+        {
+            Id = "default-mem-high",
+            Name = "High Memory Pressure",
+            Metric = "memory.used_percent",
+            Operator = AlertOperator.Gt,
+            Threshold = 85.0,
+            Severity = AlertSeverity.Warning,
+            ForSeconds = 15,
+            CooldownSeconds = 60,
+            Enabled = true
+        },
+        new AlertRule
+        {
+            Id = "default-temp-high",
+            Name = "Elevated Sensor Temperature",
+            Metric = "thermal.max_celsius",
+            Operator = AlertOperator.Gt,
+            Threshold = 85.0,
+            Severity = AlertSeverity.Critical,
+            ForSeconds = 10,
+            CooldownSeconds = 60,
+            Enabled = true
+        },
+        new AlertRule
+        {
+            Id = "default-load-high",
+            Name = "High 1m Load Average",
+            Metric = "load.one_min",
+            Operator = AlertOperator.Gt,
+            Threshold = Math.Round(Environment.ProcessorCount * 1.5, 1),
+            Severity = AlertSeverity.Warning,
+            ForSeconds = 30,
+            CooldownSeconds = 90,
+            Enabled = true
+        }
+    ];
+}

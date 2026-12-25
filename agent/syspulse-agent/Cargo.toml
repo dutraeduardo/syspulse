@@ -1,0 +1,15 @@
+[package]
+name = "syspulse-agent"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency pure-Rust Linux /proc and /sys telemetry collector for syspulse"
+license = "MIT"
+rust-version = "1.75"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "mappings": [
+    { "id": "AC-01", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/collectors/cpu.rs::tests::computes_aggregate_and_per_core_deltas" },
+    { "id": "AC-02", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/collectors/memory.rs::tests::parses_meminfo_and_loadavg" },
+    { "id": "AC-03", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/collectors/disk.rs::tests::filters_virtual_devices_and_computes_rates" },
+    { "id": "AC-04", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/collectors/network.rs::tests::filters_loopback_and_computes_rates" },
+    { "id": "AC-05", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/collectors/thermal.rs::tests::degrades_gracefully_for_missing_or_invalid_sensors" },
+    { "id": "AC-06", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/buffer.rs::tests::evicts_oldest_on_overflow_and_drains_fifo" },
+    { "id": "AC-07", "spec": "specs/001-rust-kernel-collector.spec.md", "test": "agent/syspulse-agent/src/json.rs::tests::escapes_strings_and_emits_schema_v1" },
+    { "id": "AC-08", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/AlertEngineTests.cs" },
+    { "id": "AC-09", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/SqliteTelemetryRepositoryTests.cs" },
+    { "id": "AC-10", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/ApiIntegrationTests.cs" },
+    { "id": "AC-11", "spec": "specs/002-dotnet-api-alerts-sqlite.spec.md", "test": "backend/tests/SysPulse.Tests/ApiIntegrationTests.cs" },
+    { "id": "AC-12", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/src/lib/__tests__/telemetry.test.ts" },
+    { "id": "AC-13", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/src/lib/__tests__/telemetry.test.ts" },
+    { "id": "AC-14", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/src/lib/__tests__/telemetry.test.ts" },
+    { "id": "AC-15", "spec": "specs/003-nextjs-observability-console.spec.md", "test": "web/package.json#build" },
+    { "id": "AC-16", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "scripts/harness-check.mjs" },
+    { "id": "AC-17", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "bash -n scripts/*.sh" },
+    { "id": "AC-18", "spec": "specs/004-security-docker-and-ci.spec.md", "test": ".github/workflows/ci.yml" },
+    { "id": "AC-19", "spec": "specs/004-security-docker-and-ci.spec.md", "test": "trufflehog filesystem scan" }
+  ]
+}

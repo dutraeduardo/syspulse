@@ -1,0 +1,36 @@
+# Rust
+agent/syspulse-agent/target/
+**/target/
+
+# .NET
+backend/**/bin/
+backend/**/obj/
+*.user
+*.suo
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Node / Next.js
+web/node_modules/
+web/.next/
+web/out/
+web/dist-test/
+web/next-env.d.ts
+*.tsbuildinfo
+
+# Local env & secrets
+.env
+.env.*
+!.env.example
+
+# OS / IDE / temp
+.DS_Store
+*.log
+*.tmp
+.vscode/
+.idea/
+/tmp/
