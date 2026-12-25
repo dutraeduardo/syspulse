@@ -57,6 +57,6 @@
 ## Failure Isolation
 
 - **Sensor degradation**: Missing thermal zones or denied hwmon files never abort agent collection.
-- **Database contention**: SQLite enables `journal_mode=WAL` once on startup, with `busy_timeout=5000` and `synchronous=NORMAL` per connection. `GetHistoryAsync` downsamples row IDs before reading JSON payloads to minimize RAM usage on `6h` windows.
-- **Retention**: `RetentionBackgroundService` periodically deletes telemetry older than `SYSPULSE_RETENTION_HOURS` (default `24h`).
+- **Database contention**: SQLite enables `journal_mode=WAL` once on startup, with `Cache=Private`, `busy_timeout=5000`, and `synchronous=NORMAL` per connection. `GetHistoryAsync` downsamples row IDs before reading JSON payloads to minimize RAM usage on `6h` windows.
+- **Retention**: `RetentionBackgroundService` periodically deletes telemetry samples and expired resolved `alert_events` older than `SYSPULSE_RETENTION_HOURS` (default `24h`) while preserving still-active `Firing` alerts and avoiding ghost active-alert resurrection.
 - **Stale host detection**: UI marks the feed `Agent Stale` if no telemetry frame arrives within `5` seconds while the SSE stream remains open.

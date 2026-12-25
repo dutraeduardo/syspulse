@@ -117,60 +117,65 @@ export function TelemetryDashboard(): React.JSX.Element {
         const decoder = new TextDecoder();
         let buffer = "";
 
-        while (active) {
-          const { done, value } = await reader.read();
-          if (done) {
-            throw new Error("SSE stream closed by server");
-          }
-          buffer += decoder.decode(value, { stream: true });
-          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-            throw new Error("SSE buffer exceeded safety limit");
-          }
-          const parsed = parseSseChunk(buffer);
-          buffer = parsed.remainder;
+        try {
+          while (active) {
+            const { done, value } = await reader.read();
+            if (done) {
+              throw new Error("SSE stream closed by server");
+            }
+            buffer += decoder.decode(value, { stream: true });
+            if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+              throw new Error("SSE buffer exceeded safety limit");
+            }
+            const parsed = parseSseChunk(buffer);
+            buffer = parsed.remainder;
 
-          for (const frame of parsed.frames) {
-            if (frame.event === "telemetry") {
-              let sample: TelemetrySample;
-              try {
-                sample = JSON.parse(frame.data) as TelemetrySample;
-              } catch {
-                continue;
-              }
-              if (typeof sample?.cpu?.total_percent !== "number") {
-                continue;
-              }
-              const now = Date.now();
-              if (lastArrivalRef.current > 0) {
-                const delta = now - lastArrivalRef.current;
-                if (delta >= 200 && delta <= 60000) {
-                  setIntervalMs(delta);
+            for (const frame of parsed.frames) {
+              if (frame.event === "telemetry") {
+                let sample: TelemetrySample;
+                try {
+                  sample = JSON.parse(frame.data) as TelemetrySample;
+                } catch {
+                  continue;
                 }
+                if (typeof sample?.cpu?.total_percent !== "number") {
+                  continue;
+                }
+                const now = Date.now();
+                if (lastArrivalRef.current > 0) {
+                  const delta = now - lastArrivalRef.current;
+                  if (delta >= 200 && delta <= 60000) {
+                    setIntervalMs(delta);
+                  }
+                }
+                lastArrivalRef.current = now;
+                setStreamStatus("live");
+                setSeries((prev) => {
+                  const next = [...prev, sample];
+                  return next.length > MAX_CLIENT_POINTS
+                    ? next.slice(next.length - MAX_CLIENT_POINTS)
+                    : next;
+                });
+              } else if (frame.event === "alert") {
+                let alert: AlertEvent;
+                try {
+                  alert = JSON.parse(frame.data) as AlertEvent;
+                } catch {
+                  continue;
+                }
+                if (typeof alert?.id !== "string") {
+                  continue;
+                }
+                setAlerts((prev) =>
+                  [alert, ...prev.filter((item) => item.id !== alert.id)].slice(0, 50),
+                );
+                void refreshAlertsAndRules(controller.signal).catch(() => {});
               }
-              lastArrivalRef.current = now;
-              setStreamStatus("live");
-              setSeries((prev) => {
-                const next = [...prev, sample];
-                return next.length > MAX_CLIENT_POINTS
-                  ? next.slice(next.length - MAX_CLIENT_POINTS)
-                  : next;
-              });
-            } else if (frame.event === "alert") {
-              let alert: AlertEvent;
-              try {
-                alert = JSON.parse(frame.data) as AlertEvent;
-              } catch {
-                continue;
-              }
-              if (typeof alert?.id !== "string") {
-                continue;
-              }
-              setAlerts((prev) =>
-                [alert, ...prev.filter((item) => item.id !== alert.id)].slice(0, 50),
-              );
-              void refreshAlertsAndRules(controller.signal).catch(() => {});
             }
           }
+        } finally {
+          await reader.cancel().catch(() => {});
+          reader.releaseLock();
         }
       } catch {
         if (!active) {

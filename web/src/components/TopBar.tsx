@@ -46,7 +46,7 @@ export function TopBar({
               SysPulse
             </span>
             <span className="hidden sm:inline-block rounded border border-[#222228] bg-[#111114] px-1.5 py-0.5 text-[10px] font-mono-tech text-[#71717A]">
-              v0.1.1
+              v0.1.2
             </span>
           </div>
 

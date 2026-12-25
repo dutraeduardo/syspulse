@@ -35,8 +35,8 @@ Measured on Fedora 45 (`x86_64`, Linux `7.3.9`, 16 logical cores):
 | Rust agent runtime RSS (`VmRSS` / `VmHWM`) | **2,212 kB (~2.2 MB)** |
 | Rust agent external crates | **0** (`std` only) |
 | `SysPulse.Domain` NuGet packages | **0** |
-| Web First Load JS (`/` route) | **112 kB (9.48 kB route)** |
-| Automated tests | **11 Rust + 9 xUnit + 4 Web tests (3 suites, PASS)** |
+| Web First Load JS (`/` route) | **112 kB (9.51 kB route)** |
+| Automated tests | **11 Rust + 11 xUnit + 4 Web tests (3 suites, PASS)** |
 | Compiler / doc warnings | **0** (`rustdoc`, `dotnet CS1591`, `tsc --noEmit`) |
 
 ## Quick Start (1 Command)

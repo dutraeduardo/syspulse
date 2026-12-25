@@ -229,6 +229,24 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.NotNull(broadcaster.TrySubscribe());
     }
 
+    [Fact]
+    public void Broadcaster_EnforcesMaxSubscriberCapUnderConcurrency()
+    {
+        const int cap = 4;
+        var broadcaster = new SysPulse.Api.Streaming.TelemetryBroadcaster(maxSubscribers: cap);
+        var accepted = 0;
+
+        Parallel.For(0, 32, _ =>
+        {
+            if (broadcaster.TrySubscribe() is not null)
+            {
+                Interlocked.Increment(ref accepted);
+            }
+        });
+
+        Assert.Equal(cap, accepted);
+    }
+
     public void Dispose()
     {
         _factory.Dispose();

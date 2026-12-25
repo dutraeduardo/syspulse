@@ -66,6 +66,13 @@ public interface ITelemetryRepository
     /// <summary>Deletes telemetry samples strictly older than <paramref name="cutoffUtc"/>.</summary>
     Task<int> PurgeSamplesOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Deletes alert events strictly older than <paramref name="cutoffUtc"/> while preserving
+    /// the latest <c>Firing</c> event of any still-active <c>(rule_id, host_id)</c> pair so
+    /// active alerts are never dropped and resolved alerts cannot resurrect stale firings.
+    /// </summary>
+    Task<int> PurgeResolvedAlertsOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken cancellationToken = default);
+
     /// <summary>Queries repository connectivity, active host count, and last sample time.</summary>
     Task<RepositoryHealth> GetHealthAsync(CancellationToken cancellationToken = default);
 }

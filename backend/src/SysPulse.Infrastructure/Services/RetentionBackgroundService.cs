@@ -5,7 +5,7 @@ using SysPulse.Domain.Interfaces;
 namespace SysPulse.Infrastructure.Services;
 
 /// <summary>
-/// Periodically removes telemetry samples older than the configured retention horizon.
+/// Periodically removes telemetry samples and resolved alert events older than the configured retention horizon.
 /// </summary>
 public sealed class RetentionBackgroundService : BackgroundService
 {
@@ -35,10 +35,16 @@ public sealed class RetentionBackgroundService : BackgroundService
             try
             {
                 var cutoff = DateTimeOffset.UtcNow - _retentionWindow;
-                var removed = await _repository.PurgeSamplesOlderThanAsync(cutoff, stoppingToken);
-                if (removed > 0)
+                var removedSamples = await _repository.PurgeSamplesOlderThanAsync(cutoff, stoppingToken);
+                if (removedSamples > 0)
                 {
-                    _logger.LogInformation("Purged {Count} telemetry samples older than {Cutoff:O}", removed, cutoff);
+                    _logger.LogInformation("Purged {Count} telemetry samples older than {Cutoff:O}", removedSamples, cutoff);
+                }
+
+                var removedAlerts = await _repository.PurgeResolvedAlertsOlderThanAsync(cutoff, stoppingToken);
+                if (removedAlerts > 0)
+                {
+                    _logger.LogInformation("Purged {Count} expired alert events older than {Cutoff:O}", removedAlerts, cutoff);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

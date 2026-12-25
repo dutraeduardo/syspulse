@@ -12,7 +12,7 @@ namespace SysPulse.Infrastructure.Persistence;
 /// SQLite WAL-mode repository storing telemetry samples, alert rules, and alert events.
 /// All SQL commands use strictly bound parameters.
 /// </summary>
-public sealed class SqliteTelemetryRepository : ITelemetryRepository
+public sealed class SqliteTelemetryRepository : ITelemetryRepository, IDisposable
 {
     private readonly string _connectionString;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -39,7 +39,7 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
         {
             DataSource = databasePath,
             Mode = SqliteOpenMode.ReadWriteCreate,
-            Cache = SqliteCacheMode.Shared,
+            Cache = SqliteCacheMode.Private,
             Pooling = true
         };
         _connectionString = builder.ToString();
@@ -452,6 +452,43 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
             _writeLock.Release();
         }
     }
+
+    /// <inheritdoc />
+    public async Task<int> PurgeResolvedAlertsOlderThanAsync(DateTimeOffset cutoffUtc, CancellationToken cancellationToken = default)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            await using var conn = await OpenConnectionAsync(cancellationToken);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                WITH latest AS (
+                    SELECT id, status
+                    FROM (
+                        SELECT id, status,
+                               ROW_NUMBER() OVER (PARTITION BY rule_id, host_id ORDER BY timestamp_utc DESC, rowid DESC) AS rn
+                        FROM alert_events
+                    )
+                    WHERE rn = 1
+                )
+                DELETE FROM alert_events
+                WHERE timestamp_utc < $cutoff
+                  AND NOT EXISTS (
+                      SELECT 1 FROM latest
+                      WHERE latest.id = alert_events.id AND latest.status = 'Firing'
+                  );
+                """;
+            cmd.Parameters.AddWithValue("$cutoff", cutoffUtc.UtcDateTime.ToString("O"));
+            return await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    /// <summary>Releases the internal write serialization semaphore.</summary>
+    public void Dispose() => _writeLock.Dispose();
 
     /// <inheritdoc />
     public async Task<RepositoryHealth> GetHealthAsync(CancellationToken cancellationToken = default)

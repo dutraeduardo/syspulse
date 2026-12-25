@@ -8,7 +8,7 @@ Provide a clean, zero-warning ASP.NET Core .NET 9 backend (`SysPulse.Domain`, `S
 - All three production assemblies compile with `<Nullable>enable</Nullable>`, `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>`, and `<GenerateDocumentationFile>true</GenerateDocumentationFile>` (zero `CS1591`).
 - Write endpoints (`POST /api/v1/ingest`, `POST/PUT/DELETE /api/v1/rules`) require `X-Api-Key` compared in constant time via `CryptographicOperations.FixedTimeEquals`; missing/empty configured key fails closed (`401`/`503` protection).
 - All SQL queries are strictly parameterized.
-- SQLite initializes with `journal_mode=WAL`, `synchronous=NORMAL`, and `busy_timeout=5000`.
+- SQLite initializes with `journal_mode=WAL`, `Cache=Private`, `synchronous=NORMAL`, and `busy_timeout=5000`.
 - Request bodies are capped at `256 KB` and protected by ASP.NET Core fixed-window rate limiters.
 
 ## Contracts
@@ -24,7 +24,7 @@ Provide a clean, zero-warning ASP.NET Core .NET 9 backend (`SysPulse.Domain`, `S
 - Missing or invalid `X-Api-Key`: HTTP `401 Unauthorized` without revealing expected length/value.
 - Oversized payload (`> 256 KB`) or invalid metric values (`NaN`, `Infinity`, unsupported `schema_version`): HTTP `400 Bad Request` / `413 Payload Too Large`.
 - Transient spike shorter than `ForSeconds`: transitions `Pending -> Ok` without firing false alert.
-- Old samples beyond `SYSPULSE_RETENTION_HOURS` (default 24h): pruned by `RetentionBackgroundService`.
+- Old samples and expired resolved `alert_events` beyond `SYSPULSE_RETENTION_HOURS` (default 24h): pruned by `RetentionBackgroundService` without dropping active `Firing` alerts.
 
 ## Acceptance Criteria
 - `AC-08`: `AlertEngine` enforces `Ok -> Pending -> Firing -> Resolved` state machine with `ForSeconds` and `CooldownSeconds`.

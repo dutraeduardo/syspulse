@@ -2,11 +2,13 @@
  * Pure SVG chart geometry helpers for zero-dependency time-series rendering.
  */
 
+/** Computed vertical axis bounds for an SVG time-series chart. */
 export interface SvgBounds {
   min: number;
   max: number;
 }
 
+/** Precomputed SVG path strings and axis bounds for rendering a metric series. */
 export interface ChartGeometry {
   linePath: string;
   areaPath: string;

@@ -2,11 +2,13 @@
  * Incremental Server-Sent Events (SSE) frame parser supporting partial chunks and comments.
  */
 
+/** Parsed Server-Sent Events frame containing event name and payload text. */
 export interface SseFrame {
   event: string;
   data: string;
 }
 
+/** Result of parsing an incremental SSE chunk with any trailing incomplete buffer. */
 export interface SseParseResult {
   frames: SseFrame[];
   remainder: string;

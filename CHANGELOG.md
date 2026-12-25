@@ -3,6 +3,14 @@
 All notable changes to `syspulse` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-25
+
+### Fixed & Hardened
+- **Alert retention (`backend/`)**: added `ITelemetryRepository.PurgeResolvedAlertsOlderThanAsync` using a CTE over latest `(rule_id, host_id)` rows so `RetentionBackgroundService` prunes expired resolved alert history without dropping still-active `Firing` alerts or resurrecting stale firings as ghost active alerts.
+- **SQLite WAL & SSE edge cases (`backend/`)**: switched connection pool cache mode from `SqliteCacheMode.Shared` to `SqliteCacheMode.Private` (avoiding intra-process `SQLITE_LOCKED` contention under WAL), implemented `IDisposable` on `SqliteTelemetryRepository`, made `TelemetryBroadcaster` enforce `_maxSubscribers` atomically via `Interlocked.CompareExchange`, caught abrupt `IOException` disconnects on `GET /api/v1/stream`, and tightened `ValidateSample` null checks for host strings and CPU core entries.
+- **Web SSE & TSDoc (`web/`)**: cancelled and released SSE stream readers in a `finally` block on reconnect/unmount in `TelemetryDashboard`, completed TSDoc comments across exported interfaces/types in `types.ts`, `sse.ts`, and `chart.ts`, and bumped version badge to `v0.1.2`.
+- **Tests**: expanded backend suite to `11/11` xUnit tests covering anti-ghost `alert_events` retention pruning and concurrent `TelemetryBroadcaster` subscriber cap enforcement.
+
 ## [0.1.1] - 2026-12-25
 
 ### Security & Hardening

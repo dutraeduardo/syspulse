@@ -38,7 +38,7 @@ Para editar regras de alerta na UI durante a sessão, copie a chave exibida no s
 - `PRAGMA journal_mode=WAL` permite leituras concorrentes (painel/histórico) sem bloquear a ingestão de novas amostras.
 - `synchronous=NORMAL` + `busy_timeout=5000` equilibra durabilidade e latência de escrita em disco local.
 - Downsampling determinístico na API mantém os gráficos rápidos mesmo em janelas de `6h`.
-- `RetentionBackgroundService` remove automaticamente amostras antigas conforme `SYSPULSE_RETENTION_HOURS`.
+- `RetentionBackgroundService` remove automaticamente amostras antigas e histórico expirado de alertas resolvidos (`alert_events`) conforme `SYSPULSE_RETENTION_HOURS`, preservando alertas `Firing` ainda ativos sem ressuscitar alertas fantasmas.
 
 ### Por que máquina de estados no motor de alertas (`Ok -> Pending -> Firing -> Resolved`)?
 - Evita tempestades de alertas falsos por picos passageiros de 1 segundo.

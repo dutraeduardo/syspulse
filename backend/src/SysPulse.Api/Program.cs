@@ -254,6 +254,10 @@ app.MapGet("/api/v1/stream", async (
     {
         // Client disconnected cleanly.
     }
+    catch (IOException)
+    {
+        // Client closed the socket abruptly during a write or heartbeat.
+    }
     finally
     {
         broadcaster.Unsubscribe(subId);
@@ -426,7 +430,8 @@ static string? ValidateSample(TelemetrySample sample)
     {
         return "invalid host.host_id";
     }
-    if (sample.Host.Hostname.Length > 255 || sample.Host.KernelRelease.Length > 128)
+    if (sample.Host.Hostname is null || sample.Host.KernelRelease is null
+        || sample.Host.Hostname.Length > 255 || sample.Host.KernelRelease.Length > 128)
     {
         return "host metadata exceeds maximum length";
     }
@@ -446,6 +451,11 @@ static string? ValidateSample(TelemetrySample sample)
         || sample.Disks.Count > 128 || sample.Networks.Count > 128 || sample.Thermals.Count > 256)
     {
         return "telemetry collection exceeds maximum allowed cardinality";
+    }
+    if (sample.Cpu.Cores.Any(c => c is null || !double.IsFinite(c.TotalPercent)
+            || c.TotalPercent < 0 || c.TotalPercent > 100.01))
+    {
+        return "invalid cpu core metric";
     }
     if (sample.Disks.Any(d => d is null || !double.IsFinite(d.ReadBytesPerSec) || d.ReadBytesPerSec < 0
             || !double.IsFinite(d.WriteBytesPerSec) || d.WriteBytesPerSec < 0))

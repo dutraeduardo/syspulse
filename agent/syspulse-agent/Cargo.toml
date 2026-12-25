@@ -1,6 +1,6 @@
 [package]
 name = "syspulse-agent"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Zero-dependency pure-Rust Linux /proc and /sys telemetry collector for syspulse"
 license = "MIT"

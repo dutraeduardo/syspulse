@@ -21,6 +21,7 @@ public sealed class TelemetryBroadcaster
 
     private readonly int _maxSubscribers;
     private readonly ConcurrentDictionary<Guid, Subscription> _subscribers = new();
+    private int _subscriberCount;
 
     private sealed class Subscription
     {
@@ -42,10 +43,19 @@ public sealed class TelemetryBroadcaster
     /// </summary>
     public (Guid Id, ChannelReader<SseMessage> Reader)? TrySubscribe(string? hostId = null)
     {
-        if (_subscribers.Count >= _maxSubscribers)
+        while (true)
         {
-            return null;
+            var current = Volatile.Read(ref _subscriberCount);
+            if (current >= _maxSubscribers)
+            {
+                return null;
+            }
+            if (Interlocked.CompareExchange(ref _subscriberCount, current + 1, current) == current)
+            {
+                break;
+            }
         }
+
         var id = Guid.NewGuid();
         var channel = Channel.CreateBounded<SseMessage>(new BoundedChannelOptions(64)
         {
@@ -70,6 +80,7 @@ public sealed class TelemetryBroadcaster
     {
         if (_subscribers.TryRemove(id, out var sub))
         {
+            Interlocked.Decrement(ref _subscriberCount);
             sub.Channel.Writer.TryComplete();
         }
     }

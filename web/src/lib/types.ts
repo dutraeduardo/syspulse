@@ -2,6 +2,7 @@
  * Wire contract types matching `schema_version = 1` across Rust, .NET 9, and Next.js.
  */
 
+/** Host identity and kernel runtime metadata. */
 export interface HostMetadata {
   host_id: string;
   hostname: string;
@@ -10,6 +11,7 @@ export interface HostMetadata {
   cpu_count: number;
 }
 
+/** Per-logical-core CPU utilization breakdown. */
 export interface CpuCoreMetric {
   core: number;
   total_percent: number;
@@ -19,6 +21,7 @@ export interface CpuCoreMetric {
   idle_percent: number;
 }
 
+/** Aggregate and per-core CPU utilization percentages. */
 export interface CpuMetrics {
   total_percent: number;
   user_percent: number;
@@ -28,6 +31,7 @@ export interface CpuMetrics {
   cores: CpuCoreMetric[];
 }
 
+/** Physical RAM and swap usage counters in bytes and percentages. */
 export interface MemoryMetrics {
   total_bytes: number;
   available_bytes: number;
@@ -40,6 +44,7 @@ export interface MemoryMetrics {
   swap_used_percent: number;
 }
 
+/** System load averages and kernel task counts. */
 export interface LoadMetrics {
   one_min: number;
   five_min: number;
@@ -48,12 +53,14 @@ export interface LoadMetrics {
   total_processes: number;
 }
 
+/** Block device read/write throughput rates in bytes per second. */
 export interface DiskMetric {
   name: string;
   read_bytes_per_sec: number;
   write_bytes_per_sec: number;
 }
 
+/** Network interface throughput and cumulative error/drop counters. */
 export interface NetworkMetric {
   interface: string;
   rx_bytes_per_sec: number;
@@ -64,11 +71,13 @@ export interface NetworkMetric {
   tx_drops: number;
 }
 
+/** Hardware or thermal zone temperature reading in degrees Celsius. */
 export interface ThermalMetric {
   label: string;
   temp_celsius: number;
 }
 
+/** Complete host telemetry snapshot matching wire contract `schema_version = 1`. */
 export interface TelemetrySample {
   schema_version: number;
   timestamp_utc: string;
@@ -81,10 +90,14 @@ export interface TelemetrySample {
   thermals: ThermalMetric[];
 }
 
+/** Comparison operator for alert threshold rules. */
 export type AlertOperator = "Gt" | "Lt";
+/** Severity classification for alert rules and events. */
 export type AlertSeverity = "Info" | "Warning" | "Critical";
+/** Lifecycle state of an evaluated alert condition. */
 export type AlertStatus = "Ok" | "Pending" | "Firing" | "Resolved";
 
+/** Persisted alert rule configuration returned by the API. */
 export interface AlertRule {
   id: string;
   name: string;
@@ -97,6 +110,7 @@ export interface AlertRule {
   enabled: boolean;
 }
 
+/** Request payload for creating or updating an alert rule. */
 export interface UpsertRulePayload {
   name: string;
   metric: string;
@@ -108,6 +122,7 @@ export interface UpsertRulePayload {
   enabled: boolean;
 }
 
+/** Alert state transition event emitted by the backend alert engine. */
 export interface AlertEvent {
   id: string;
   rule_id: string;
@@ -122,10 +137,13 @@ export interface AlertEvent {
   message: string;
 }
 
+/** Supported history lookback windows for telemetry queries. */
 export type HistoryWindow = "5m" | "15m" | "1h" | "6h";
 
+/** Connection and freshness state of the live SSE dashboard stream. */
 export type StreamStatus = "connecting" | "live" | "reconnecting" | "stale";
 
+/** Metric selector keys accepted by the alert rule engine. */
 export const SUPPORTED_ALERT_METRICS = [
   "cpu.total_percent",
   "memory.used_percent",
