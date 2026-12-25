@@ -20,6 +20,7 @@ import { TopBar } from "./TopBar";
 
 const MAX_CLIENT_POINTS = 180;
 const STALE_THRESHOLD_MS = 5000;
+const MAX_SSE_BUFFER_CHARS = 512 * 1024;
 
 /**
  * Primary real-time telemetry workspace coordinating initial REST hydration,
@@ -63,9 +64,11 @@ export function TelemetryDashboard(): React.JSX.Element {
         setApiError(null);
         if (history.length > 0) {
           const latestTs = new Date(history[history.length - 1].timestamp_utc).getTime();
-          lastArrivalRef.current = latestTs;
-          if (Date.now() - latestTs <= STALE_THRESHOLD_MS) {
-            setStreamStatus("live");
+          if (Number.isFinite(latestTs)) {
+            lastArrivalRef.current = Math.max(lastArrivalRef.current, latestTs);
+            if (Date.now() - latestTs <= STALE_THRESHOLD_MS) {
+              setStreamStatus("live");
+            }
           }
         }
         await refreshAlertsAndRules(controller.signal);
@@ -120,12 +123,23 @@ export function TelemetryDashboard(): React.JSX.Element {
             throw new Error("SSE stream closed by server");
           }
           buffer += decoder.decode(value, { stream: true });
+          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
+            throw new Error("SSE buffer exceeded safety limit");
+          }
           const parsed = parseSseChunk(buffer);
           buffer = parsed.remainder;
 
           for (const frame of parsed.frames) {
             if (frame.event === "telemetry") {
-              const sample = JSON.parse(frame.data) as TelemetrySample;
+              let sample: TelemetrySample;
+              try {
+                sample = JSON.parse(frame.data) as TelemetrySample;
+              } catch {
+                continue;
+              }
+              if (typeof sample?.cpu?.total_percent !== "number") {
+                continue;
+              }
               const now = Date.now();
               if (lastArrivalRef.current > 0) {
                 const delta = now - lastArrivalRef.current;
@@ -142,9 +156,19 @@ export function TelemetryDashboard(): React.JSX.Element {
                   : next;
               });
             } else if (frame.event === "alert") {
-              const alert = JSON.parse(frame.data) as AlertEvent;
-              setAlerts((prev) => [alert, ...prev].slice(0, 50));
-              void refreshAlertsAndRules();
+              let alert: AlertEvent;
+              try {
+                alert = JSON.parse(frame.data) as AlertEvent;
+              } catch {
+                continue;
+              }
+              if (typeof alert?.id !== "string") {
+                continue;
+              }
+              setAlerts((prev) =>
+                [alert, ...prev.filter((item) => item.id !== alert.id)].slice(0, 50),
+              );
+              void refreshAlertsAndRules(controller.signal).catch(() => {});
             }
           }
         }

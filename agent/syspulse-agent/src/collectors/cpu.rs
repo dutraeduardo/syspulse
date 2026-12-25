@@ -143,15 +143,24 @@ pub fn compute_cpu_metrics(prev: &CpuSnapshot, curr: &CpuSnapshot) -> CpuMetrics
 }
 
 fn compute_percent(prev: CpuCounters, curr: CpuCounters) -> (f64, f64, f64, f64, f64) {
-    let d_user = curr.user.saturating_sub(prev.user) + curr.nice.saturating_sub(prev.nice);
-    let d_system = curr.system.saturating_sub(prev.system)
-        + curr.irq.saturating_sub(prev.irq)
-        + curr.softirq.saturating_sub(prev.softirq);
+    let d_user = curr
+        .user
+        .saturating_sub(prev.user)
+        .saturating_add(curr.nice.saturating_sub(prev.nice));
+    let d_system = curr
+        .system
+        .saturating_sub(prev.system)
+        .saturating_add(curr.irq.saturating_sub(prev.irq))
+        .saturating_add(curr.softirq.saturating_sub(prev.softirq));
     let d_iowait = curr.iowait.saturating_sub(prev.iowait);
     let d_idle = curr.idle.saturating_sub(prev.idle);
     let d_steal = curr.steal.saturating_sub(prev.steal);
 
-    let d_total = d_user + d_system + d_iowait + d_idle + d_steal;
+    let d_total = d_user
+        .saturating_add(d_system)
+        .saturating_add(d_iowait)
+        .saturating_add(d_idle)
+        .saturating_add(d_steal);
     if d_total == 0 {
         return (0.0, 0.0, 0.0, 0.0, 100.0);
     }

@@ -3,6 +3,17 @@
 All notable changes to `syspulse` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-25
+
+### Security & Hardening
+- **Rust collector (`agent/syspulse-agent`)**: rejected CRLF/control/whitespace characters in `HttpTarget::parse` and `SYSPULSE_API_KEY` (prevents HTTP header injection), reused `HttpTarget::parse` during CLI validation, redacted `api_key` in `AgentConfig` `Debug` output, fixed IPv6 bracketed `Host` / socket authority formatting, looped response status reads until `\n`, normalized `-0.0` in JSON output, used `CARGO_PKG_VERSION` for `User-Agent`, filtered `mmcblk*boot*`/`rpmb`, used `saturating_add` in CPU delta totals, and rejected non-finite/negative `/proc/loadavg` and `/proc/uptime` values.
+- **.NET 9 backend (`backend/`)**: rejected duplicate `X-Api-Key` headers (`401`), enforced `Enum.IsDefined` for `AlertOperator`/`AlertSeverity` (`400`), hardened `ValidateSample` against null sub-objects, future timestamps (`> +5m`), unbounded collection cardinality, and non-finite/negative rates; switched rate limiters to per-client-IP partitions; enforced a bounded SSE subscriber cap (`128` default, `429` on saturation); invalidated stale `AlertEngine` state when `PUT /api/v1/rules/{id}` mutates condition semantics.
+- **SQLite repository**: executed `PRAGMA journal_mode=WAL;` once during `InitializeAsync` instead of per connection, enforced `CultureInfo.InvariantCulture` UTC timestamp parsing, and optimized `GetHistoryAsync` to downsample row IDs before fetching/deserializing JSON payloads.
+- **Next.js console (`web/`)**: added `X-Content-Type-Options`, `X-Frame-Options`, and `Referrer-Policy` headers in `next.config.ts`, bounded SSE chunk buffering (`512 KB`), guarded per-frame `JSON.parse`, deduplicated live alert events, prevented stale `lastArrivalRef` overwrites on history hydration, aligned client rule validation bounds, and updated version badge to `v0.1.1`.
+
+### Tests
+- Expanded Rust unit tests (header injection, IPv6 authority, secret Debug redaction, `mmcblk0boot0`, non-finite loadavg), .NET integration/unit tests (duplicate key, invalid enum, future timestamp, SSE subscriber cap), and Web tests (CRLF/multi-line SSE, invalid clock timestamp).
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

@@ -35,7 +35,8 @@ pub fn read_host_metadata(detected_cores: usize) -> HostMetadata {
 
 /// Parses the first numeric field (total uptime seconds) from `/proc/uptime`.
 pub fn parse_uptime_seconds(contents: &str) -> Option<f64> {
-    contents.split_whitespace().next()?.parse::<f64>().ok()
+    let val = contents.split_whitespace().next()?.parse::<f64>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
 }
 
 fn read_hostname() -> String {

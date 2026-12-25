@@ -38,6 +38,12 @@ impl std::error::Error for TransportError {}
 impl HttpTarget {
     /// Parses an `http://host[:port]/path` URL into connection parts.
     pub fn parse(url: &str) -> Result<Self, TransportError> {
+        if has_control_or_whitespace(url) {
+            return Err(TransportError(
+                "endpoint URL must not contain control characters or whitespace".to_string(),
+            ));
+        }
+
         let rest = url
             .strip_prefix("http://")
             .ok_or_else(|| TransportError("only http:// URLs are supported".to_string()))?;
@@ -56,8 +62,10 @@ impl HttpTarget {
             let port = if let Some(p) = after.strip_prefix(':') {
                 p.parse::<u16>()
                     .map_err(|_| TransportError(format!("invalid port '{p}'")))?
-            } else {
+            } else if after.is_empty() {
                 80
+            } else {
+                return Err(TransportError(format!("invalid IPv6 authority '{authority}'")));
             };
             (host, port)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
@@ -79,6 +87,19 @@ impl HttpTarget {
             path: path.to_string(),
         })
     }
+
+    /// Formats `host:port` with brackets around IPv6 literals for sockets and HTTP `Host`.
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+fn has_control_or_whitespace(value: &str) -> bool {
+    value.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
 /// Sends a JSON payload via HTTP/1.1 `POST` and validates a `2xx` status code.
@@ -87,7 +108,21 @@ pub fn post_json(
     body: &str,
     api_key: Option<&str>,
 ) -> Result<u16, TransportError> {
-    let addr = format!("{}:{}", target.host, target.port)
+    if has_control_or_whitespace(&target.host) || has_control_or_whitespace(&target.path) {
+        return Err(TransportError(
+            "invalid characters in target host or path".to_string(),
+        ));
+    }
+    if let Some(key) = api_key {
+        if key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(TransportError(
+                "SYSPULSE_API_KEY must not contain control characters".to_string(),
+            ));
+        }
+    }
+
+    let authority = target.authority();
+    let addr = authority
         .to_socket_addrs()
         .map_err(|e| TransportError(format!("dns resolution failed: {e}")))?
         .next()
@@ -100,11 +135,11 @@ pub fn post_json(
 
     let mut request = String::with_capacity(body.len() + 256);
     request.push_str(&format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: syspulse-agent/0.1.0\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: syspulse-agent/{}\r\n",
         target.path,
-        target.host,
-        target.port,
-        body.len()
+        authority,
+        body.len(),
+        env!("CARGO_PKG_VERSION")
     ));
     if let Some(key) = api_key {
         request.push_str(&format!("X-Api-Key: {key}\r\n"));
@@ -120,14 +155,24 @@ pub fn post_json(
         .map_err(|e| TransportError(format!("flush failed: {e}")))?;
 
     let mut buf = [0u8; 512];
-    let n = stream
-        .read(&mut buf)
-        .map_err(|e| TransportError(format!("read failed: {e}")))?;
-    if n == 0 {
+    let mut read_len = 0;
+    while read_len < buf.len() {
+        let n = stream
+            .read(&mut buf[read_len..])
+            .map_err(|e| TransportError(format!("read failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        read_len += n;
+        if buf[..read_len].contains(&b'\n') {
+            break;
+        }
+    }
+    if read_len == 0 {
         return Err(TransportError("empty HTTP response".to_string()));
     }
 
-    let head = String::from_utf8_lossy(&buf[..n]);
+    let head = String::from_utf8_lossy(&buf[..read_len]);
     let status = parse_status_code(&head)?;
     if (200..300).contains(&status) {
         Ok(status)
@@ -175,6 +220,11 @@ mod tests {
         let v6 = HttpTarget::parse("http://[::1]:8080/ingest").expect("parse v6");
         assert_eq!(v6.host, "::1");
         assert_eq!(v6.port, 8080);
+        assert_eq!(v6.authority(), "[::1]:8080");
+
+        assert!(HttpTarget::parse("http://127.0.0.1:5190/ingest\r\nX-Inject: 1").is_err());
+        assert!(HttpTarget::parse("http://[::1]garbage/ingest").is_err());
+        assert!(post_json(&target, "{}", Some("bad\r\nkey")).is_err());
 
         assert_eq!(parse_status_code("HTTP/1.1 202 Accepted\r\n").expect("202"), 202);
         assert_eq!(next_backoff(Duration::from_secs(20)), Duration::from_secs(30));

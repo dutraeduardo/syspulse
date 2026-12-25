@@ -179,6 +179,56 @@ public sealed class ApiIntegrationTests : IDisposable
         Assert.Equal(HttpStatusCode.Unauthorized, res.StatusCode);
     }
 
+    [Fact]
+    public async Task RejectsDuplicateApiKey_InvalidEnum_AndFutureTimestamp()
+    {
+        using var client = _factory.CreateClient();
+        var sample = TestSamples.Create(DateTimeOffset.UtcNow);
+
+        using var dupKeyReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest")
+        {
+            Content = JsonContent.Create(sample, options: JsonOptions)
+        };
+        dupKeyReq.Headers.TryAddWithoutValidation("X-Api-Key", [TestApiKey, TestApiKey]);
+        var dupRes = await client.SendAsync(dupKeyReq);
+        Assert.Equal(HttpStatusCode.Unauthorized, dupRes.StatusCode);
+
+        using var futureReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/ingest")
+        {
+            Content = JsonContent.Create(
+                TestSamples.Create(DateTimeOffset.UtcNow.AddHours(2)),
+                options: JsonOptions)
+        };
+        futureReq.Headers.Add("X-Api-Key", TestApiKey);
+        var futureRes = await client.SendAsync(futureReq);
+        Assert.Equal(HttpStatusCode.BadRequest, futureRes.StatusCode);
+
+        using var badEnumReq = new HttpRequestMessage(HttpMethod.Post, "/api/v1/rules")
+        {
+            Content = new StringContent(
+                """{"name":"BadOp","metric":"cpu.total_percent","operator":999,"threshold":80,"severity":"Warning","for_seconds":0,"cooldown_seconds":0,"enabled":true}""",
+                System.Text.Encoding.UTF8,
+                "application/json")
+        };
+        badEnumReq.Headers.Add("X-Api-Key", TestApiKey);
+        var badEnumRes = await client.SendAsync(badEnumReq);
+        Assert.Equal(HttpStatusCode.BadRequest, badEnumRes.StatusCode);
+    }
+
+    [Fact]
+    public void Broadcaster_EnforcesMaxSubscriberCap()
+    {
+        var broadcaster = new SysPulse.Api.Streaming.TelemetryBroadcaster(maxSubscribers: 2);
+        var s1 = broadcaster.TrySubscribe();
+        var s2 = broadcaster.TrySubscribe();
+        var s3 = broadcaster.TrySubscribe();
+        Assert.NotNull(s1);
+        Assert.NotNull(s2);
+        Assert.Null(s3);
+        broadcaster.Unsubscribe(s1.Value.Id);
+        Assert.NotNull(broadcaster.TrySubscribe());
+    }
+
     public void Dispose()
     {
         _factory.Dispose();

@@ -21,7 +21,7 @@ pub const MAX_BUFFER_CAPACITY: usize = 10_000;
 pub const API_KEY_ENV: &str = "SYSPULSE_API_KEY";
 
 /// Runtime configuration resolved from CLI arguments and environment variables.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     /// Target HTTP endpoint URL (`http://host[:port]/path`).
     pub endpoint: String,
@@ -35,6 +35,19 @@ pub struct AgentConfig {
     pub stdout: bool,
     /// Optional API key loaded exclusively from `SYSPULSE_API_KEY`.
     pub api_key: Option<String>,
+}
+
+impl fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("endpoint", &self.endpoint)
+            .field("interval_ms", &self.interval_ms)
+            .field("buffer_capacity", &self.buffer_capacity)
+            .field("once", &self.once)
+            .field("stdout", &self.stdout)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Action requested by command-line parsing.
@@ -159,19 +172,11 @@ impl AgentConfig {
     }
 }
 
-/// Validates that an endpoint starts with `http://` and includes a host.
+/// Validates that an endpoint parses as a safe `http://host[:port]/path` URL.
 fn validate_endpoint(url: &str) -> Result<(), ConfigError> {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err(ConfigError(
-            "endpoint must use http:// scheme (place behind a TLS proxy for remote HTTPS)"
-                .to_string(),
-        ));
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(ConfigError("endpoint URL is missing a host".to_string()));
-    }
-    Ok(())
+    crate::transport::HttpTarget::parse(url)
+        .map(|_| ())
+        .map_err(|e| ConfigError(format!("invalid endpoint URL: {e}")))
 }
 
 /// Returns human-readable CLI usage documentation.
@@ -230,8 +235,16 @@ mod tests {
                 assert!(cfg.once);
                 assert!(cfg.stdout);
                 assert_eq!(cfg.api_key.as_deref(), Some("test-key"));
+                assert!(!format!("{cfg:?}").contains("test-key"));
+                assert!(format!("{cfg:?}").contains("[REDACTED]"));
             }
             _ => panic!("expected Run action"),
         }
+    }
+
+    #[test]
+    fn rejects_invalid_port_and_header_injection_in_endpoint() {
+        assert!(AgentConfig::from_args_with_key(["--endpoint", "http://127.0.0.1:99999/x"], None).is_err());
+        assert!(AgentConfig::from_args_with_key(["--endpoint", "http://127.0.0.1:5190/x\r\nEvil: 1"], None).is_err());
     }
 }

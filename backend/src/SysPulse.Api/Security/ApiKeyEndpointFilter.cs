@@ -38,10 +38,10 @@ public sealed class ApiKeyEndpointFilter : IEndpointFilter
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
 
-        if (!request.Headers.TryGetValue(HeaderName, out var providedValues))
+        if (!request.Headers.TryGetValue(HeaderName, out var providedValues) || providedValues.Count != 1)
         {
             return Results.Json(
-                new { error = "missing X-Api-Key header" },
+                new { error = "missing or duplicate X-Api-Key header" },
                 statusCode: StatusCodes.Status401Unauthorized);
         }
 

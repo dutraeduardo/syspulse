@@ -16,19 +16,36 @@ public sealed record SseMessage(string EventType, string HostId, string JsonData
 /// </summary>
 public sealed class TelemetryBroadcaster
 {
+    /// <summary>Maximum concurrent SSE subscribers retained in memory.</summary>
+    public const int DefaultMaxSubscribers = 128;
+
+    private readonly int _maxSubscribers;
+    private readonly ConcurrentDictionary<Guid, Subscription> _subscribers = new();
+
     private sealed class Subscription
     {
         public required Channel<SseMessage> Channel { get; init; }
         public string? HostId { get; init; }
     }
 
-    private readonly ConcurrentDictionary<Guid, Subscription> _subscribers = new();
+    /// <summary>
+    /// Creates a broadcaster enforcing a maximum concurrent subscriber count.
+    /// </summary>
+    /// <param name="maxSubscribers">Upper bound on active SSE connections.</param>
+    public TelemetryBroadcaster(int maxSubscribers = DefaultMaxSubscribers)
+    {
+        _maxSubscribers = Math.Max(1, maxSubscribers);
+    }
 
     /// <summary>
-    /// Registers a new SSE subscriber with a bounded drop-oldest buffer.
+    /// Registers a new SSE subscriber with a bounded drop-oldest buffer, or returns <c>null</c> at capacity.
     /// </summary>
-    public (Guid Id, ChannelReader<SseMessage> Reader) Subscribe(string? hostId = null)
+    public (Guid Id, ChannelReader<SseMessage> Reader)? TrySubscribe(string? hostId = null)
     {
+        if (_subscribers.Count >= _maxSubscribers)
+        {
+            return null;
+        }
         var id = Guid.NewGuid();
         var channel = Channel.CreateBounded<SseMessage>(new BoundedChannelOptions(64)
         {
@@ -39,6 +56,12 @@ public sealed class TelemetryBroadcaster
         _subscribers[id] = new Subscription { Channel = channel, HostId = hostId };
         return (id, channel.Reader);
     }
+
+    /// <summary>
+    /// Registers a new SSE subscriber, throwing when the subscriber cap is reached.
+    /// </summary>
+    public (Guid Id, ChannelReader<SseMessage> Reader) Subscribe(string? hostId = null) =>
+        TrySubscribe(hostId) ?? throw new InvalidOperationException("maximum SSE subscriber limit reached");
 
     /// <summary>
     /// Removes a subscriber and completes its channel.

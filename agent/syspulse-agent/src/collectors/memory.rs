@@ -110,9 +110,16 @@ fn parse_f64_token(token: Option<&str>, label: &str) -> io::Result<f64> {
     let raw = token.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, format!("missing {label} in /proc/loadavg"))
     })?;
-    raw.parse::<f64>().map_err(|_| {
+    let val = raw.parse::<f64>().map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidData, format!("invalid {label} '{raw}'"))
-    })
+    })?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("out-of-range {label} '{raw}'"),
+        ));
+    }
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -143,5 +150,7 @@ SwapFree:        6000000 kB
         assert!((load.fifteen_min - 0.85).abs() < 0.001);
         assert_eq!(load.running_processes, 3);
         assert_eq!(load.total_processes, 1807);
+        assert!(parse_proc_loadavg("NaN 1.0 0.5 1/10 1").is_err());
+        assert!(parse_proc_loadavg("-1.0 1.0 0.5 1/10 1").is_err());
     }
 }

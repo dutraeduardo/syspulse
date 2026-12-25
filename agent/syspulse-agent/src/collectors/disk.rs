@@ -97,7 +97,7 @@ pub fn is_physical_disk_name(name: &str) -> bool {
     }
 
     if name.starts_with("mmcblk") {
-        return !name.contains('p');
+        return !name.contains('p') && !name.contains("boot") && !name.contains("rpmb");
     }
 
     if name.starts_with("sd") || name.starts_with("vd") || name.starts_with("hd") || name.starts_with("xvd") {
@@ -136,6 +136,8 @@ mod tests {
         assert!(!prev.contains_key("ram0"));
         assert!(!prev.contains_key("nvme0n1p1"));
         assert!(!prev.contains_key("sda1"));
+        assert!(!is_physical_disk_name("mmcblk0boot0"));
+        assert!(is_physical_disk_name("mmcblk0"));
 
         let metrics = compute_disk_metrics(&prev, &curr, 2.0);
         let nvme = metrics.iter().find(|d| d.name == "nvme0n1").expect("nvme");

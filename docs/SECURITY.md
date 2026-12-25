@@ -9,8 +9,10 @@
 | **Timing side channels** | `ApiKeyEndpointFilter` compares UTF-8 bytes of `X-Api-Key` using `CryptographicOperations.FixedTimeEquals`. |
 | **Fail-closed writes** | When `SYSPULSE_API_KEY` is unset or empty, write endpoints (`POST /api/v1/ingest`, `POST/PUT/DELETE /api/v1/rules`) deny access instead of allowing anonymous writes. |
 | **SQL injection** | All SQLite commands use bound parameters (`$param`); zero string interpolation in SQL values. |
-| **Resource exhaustion** | Bounded ring buffer in agent; `256 KB` `MaxRequestBodySize`, fixed-window ASP.NET Core rate limiters (separate policies for ingest and read), bounded SSE subscriber channels, and automatic sample retention pruning. |
-| **Browser hardening** | API emits `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and explicit CORS allowlist (`SYSPULSE_CORS_ORIGINS`). |
+| **Header & transport hardening** | `syspulse-agent` rejects CRLF/control characters in endpoint URLs and `SYSPULSE_API_KEY`, formats IPv6 literals cleanly (`[::1]:port`), and redacts `api_key` in `Debug` output. |
+| **Input & enum validation** | API rejects null sections, invalid enum integers (`Enum.IsDefined`), extreme future timestamps (`> +5m`), non-finite/negative throughput, and oversized collections before storage. |
+| **Resource exhaustion** | Bounded ring buffer in agent; `256 KB` `MaxRequestBodySize`, per-client-IP fixed-window ASP.NET Core rate limiters (separate policies for ingest and read), bounded SSE subscriber channels (max `128` concurrent clients), bounded `512 KB` web SSE frame buffer, and automatic sample retention pruning. |
+| **Browser hardening** | Both API and Next.js (`next.config.ts`) emit `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`; API enforces explicit CORS allowlist (`SYSPULSE_CORS_ORIGINS`). |
 | **UI secret hygiene** | Write API key is never baked into the Next.js bundle (`NEXT_PUBLIC_*` contains only the API base URL). Operators enter a session-scoped key in memory only when mutating alert rules. |
 | **Containers** | Multi-stage Dockerfiles run as non-root users; the agent mounts `/proc` and `/sys` read-only (`:ro`). |
 | **CI permissions** | GitHub Actions declares least-privilege `permissions: { contents: read }`. |

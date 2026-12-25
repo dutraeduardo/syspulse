@@ -46,8 +46,18 @@ export function AlertsPanel({
     }
     const parsedThreshold = Number(threshold);
     const parsedFor = Number.parseInt(forSeconds, 10);
-    if (!name.trim() || !Number.isFinite(parsedThreshold) || Number.isNaN(parsedFor)) {
-      setFeedback({ kind: "err", text: "Enter a valid rule name, threshold, and duration." });
+    if (
+      !name.trim() ||
+      name.trim().length > 120 ||
+      !Number.isFinite(parsedThreshold) ||
+      Number.isNaN(parsedFor) ||
+      parsedFor < 0 ||
+      parsedFor > 86400
+    ) {
+      setFeedback({
+        kind: "err",
+        text: "Enter a valid rule name (1..120 chars), finite threshold, and duration (0..86400s).",
+      });
       return;
     }
 

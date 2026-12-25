@@ -12,7 +12,7 @@ Real-time Linux telemetry and observability platform built with three minimal, p
 /proc & /sys (read-only)
    │
    ▼
-syspulse-agent (Rust, pure std, 442 KB stripped, ~2.4 MB RSS)
+syspulse-agent (Rust, pure std, 442 KB stripped, ~2.2 MB RSS)
    │  HTTP/1.1 POST /api/v1/ingest  (X-Api-Key from env, bounded FIFO ring buffer)
    ▼
 SysPulse.Api (.NET 9 Minimal API)
@@ -31,12 +31,12 @@ Measured on Fedora 45 (`x86_64`, Linux `7.3.9`, 16 logical cores):
 
 | Metric | Measured Value |
 |--------|----------------|
-| Rust agent release binary (stripped, LTO) | **442 KB** |
-| Rust agent runtime RSS (`VmRSS` / `VmHWM`) | **2,460 kB (~2.4 MB)** |
+| Rust agent release binary (stripped, LTO) | **442 KB (452,128 bytes)** |
+| Rust agent runtime RSS (`VmRSS` / `VmHWM`) | **2,212 kB (~2.2 MB)** |
 | Rust agent external crates | **0** (`std` only) |
 | `SysPulse.Domain` NuGet packages | **0** |
-| Web First Load JS (`/` route) | **112 kB** |
-| Automated tests | **10 Rust + 7 xUnit + 3 Web suites (PASS)** |
+| Web First Load JS (`/` route) | **112 kB (9.48 kB route)** |
+| Automated tests | **11 Rust + 9 xUnit + 4 Web tests (3 suites, PASS)** |
 | Compiler / doc warnings | **0** (`rustdoc`, `dotnet CS1591`, `tsc --noEmit`) |
 
 ## Quick Start (1 Command)
@@ -69,7 +69,8 @@ All containers use multi-stage builds and run as non-root users; the agent mount
 - `SYSPULSE_API_KEY` is never accepted as a CLI argument (prevents `ps` exposure) and never committed to git.
 - Write routes validate `X-Api-Key` using `CryptographicOperations.FixedTimeEquals` **before** JSON model binding and fail closed when unconfigured (`HTTP 503`).
 - All SQLite queries are parameterized; WAL mode avoids read/write stalls.
-- API sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, explicit CORS allowlist, `256 KB` payload cap, and separate ingest/read rate limiters.
+- API sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` (mirrored in `web/next.config.ts`), explicit CORS allowlist, `256 KB` payload cap, per-client-IP ingest/read rate limiters, and a `128`-subscriber SSE cap.
+- Agent rejects CRLF/control characters in endpoints and `SYSPULSE_API_KEY`, handles IPv6 authority cleanly, and redacts secrets from `Debug` formatting.
 - Verified with `trufflehog` (`0` verified, `0` unverified secrets).
 
 See [docs/SECURITY.md](docs/SECURITY.md) for the full threat model.

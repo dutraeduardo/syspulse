@@ -49,7 +49,8 @@ Para editar regras de alerta na UI durante a sessão, copie a chave exibida no s
 - Telemetria é unidirecional (servidor → navegador). SSE roda sobre HTTP padrão, tem reconexão nativa, heartbeat simples (`: ping`) e menos complexidade operacional que WebSocket quando o cliente só envia comandos esporádicos (CRUD de regras via REST).
 
 ### Como a segurança foi tratada?
-- Comparação em tempo constante (`CryptographicOperations.FixedTimeEquals`) para `X-Api-Key`.
-- Chave lida apenas de variável de ambiente no agente (nunca via argumento de CLI exposto em `ps`).
-- Queries SQL 100% parametrizadas, corpo máximo de `256 KB`, rate limiting separado para ingest/leitura, headers de segurança e containers não-root.
+- Comparação em tempo constante (`CryptographicOperations.FixedTimeEquals`) para `X-Api-Key` (rejeitando cabeçalhos duplicados).
+- Chave lida apenas de variável de ambiente no agente (nunca via argumento de CLI exposto em `ps`, redigida em `Debug` e validada contra injeção CRLF).
+- Validação estrita de enums (`Enum.IsDefined`), timestamps futuros (`<= +5m`), coleções limitadas e taxas não-negativas finitas.
+- Queries SQL 100% parametrizadas, corpo máximo de `256 KB`, rate limiting por IP (ingest/leitura), teto de `128` assinantes SSE, headers de segurança na API e no Next.js e containers não-root.
 - Auditoria automática com `trufflehog` (0 segredos).

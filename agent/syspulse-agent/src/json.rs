@@ -195,7 +195,11 @@ pub fn write_json_string(out: &mut String, value: &str) {
 }
 
 fn write_f64(out: &mut String, value: f64, decimals: usize) {
-    let safe = if value.is_finite() { value } else { 0.0 };
+    let safe = if value.is_finite() && value != 0.0 {
+        value
+    } else {
+        0.0
+    };
     let _ = write!(out, "{safe:.decimals$}");
 }
 

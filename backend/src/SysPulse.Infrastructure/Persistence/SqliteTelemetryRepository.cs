@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
@@ -51,6 +52,10 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
         try
         {
             await using var conn = await OpenConnectionAsync(cancellationToken);
+
+            await using var pragma = conn.CreateCommand();
+            pragma.CommandText = "PRAGMA journal_mode=WAL;";
+            await pragma.ExecuteNonQueryAsync(cancellationToken);
 
             const string ddl = """
                 CREATE TABLE IF NOT EXISTS telemetry_samples (
@@ -194,31 +199,60 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
     {
         var limitPoints = Math.Clamp(maxPoints, 1, 1000);
         var sinceIso = sinceUtc.UtcDateTime.ToString("O");
-        var all = new List<TelemetrySample>();
 
         await using var conn = await OpenConnectionAsync(cancellationToken);
-        await using var cmd = conn.CreateCommand();
+        var ids = new List<long>();
+        await using (var idCmd = conn.CreateCommand())
+        {
+            if (string.IsNullOrWhiteSpace(hostId))
+            {
+                idCmd.CommandText = """
+                    SELECT id
+                    FROM telemetry_samples
+                    WHERE timestamp_utc >= $since
+                    ORDER BY timestamp_utc ASC, id ASC;
+                    """;
+            }
+            else
+            {
+                idCmd.CommandText = """
+                    SELECT id
+                    FROM telemetry_samples
+                    WHERE host_id = $hostId AND timestamp_utc >= $since
+                    ORDER BY timestamp_utc ASC, id ASC;
+                    """;
+                idCmd.Parameters.AddWithValue("$hostId", hostId);
+            }
+            idCmd.Parameters.AddWithValue("$since", sinceIso);
 
-        if (string.IsNullOrWhiteSpace(hostId))
-        {
-            cmd.CommandText = """
-                SELECT payload_json
-                FROM telemetry_samples
-                WHERE timestamp_utc >= $since
-                ORDER BY timestamp_utc ASC, id ASC;
-                """;
+            await using var idReader = await idCmd.ExecuteReaderAsync(cancellationToken);
+            while (await idReader.ReadAsync(cancellationToken))
+            {
+                ids.Add(idReader.GetInt64(0));
+            }
         }
-        else
+
+        if (ids.Count == 0)
         {
-            cmd.CommandText = """
-                SELECT payload_json
-                FROM telemetry_samples
-                WHERE host_id = $hostId AND timestamp_utc >= $since
-                ORDER BY timestamp_utc ASC, id ASC;
-                """;
-            cmd.Parameters.AddWithValue("$hostId", hostId);
+            return [];
         }
-        cmd.Parameters.AddWithValue("$since", sinceIso);
+
+        var selectedIds = Downsample(ids, limitPoints);
+        var results = new List<TelemetrySample>(selectedIds.Count);
+        await using var cmd = conn.CreateCommand();
+        var paramNames = new List<string>(selectedIds.Count);
+        for (var i = 0; i < selectedIds.Count; i++)
+        {
+            var pname = $"$id{i}";
+            paramNames.Add(pname);
+            cmd.Parameters.AddWithValue(pname, selectedIds[i]);
+        }
+        cmd.CommandText = $"""
+            SELECT payload_json
+            FROM telemetry_samples
+            WHERE id IN ({string.Join(", ", paramNames)})
+            ORDER BY timestamp_utc ASC, id ASC;
+            """;
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -227,11 +261,11 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
             var sample = JsonSerializer.Deserialize<TelemetrySample>(payload, JsonOptions);
             if (sample is not null)
             {
-                all.Add(sample);
+                results.Add(sample);
             }
         }
 
-        return Downsample(all, limitPoints);
+        return results;
     }
 
     /// <inheritdoc />
@@ -319,7 +353,10 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
                 Status = Enum.Parse<AlertState>(reader.GetString(6)),
                 ObservedValue = reader.GetDouble(7),
                 Threshold = reader.GetDouble(8),
-                TimestampUtc = DateTimeOffset.Parse(reader.GetString(9)),
+                TimestampUtc = DateTimeOffset.Parse(
+                    reader.GetString(9),
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal),
                 Message = reader.GetString(10)
             });
         }
@@ -434,7 +471,11 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
         await using var lastCmd = conn.CreateCommand();
         lastCmd.CommandText = "SELECT MAX(timestamp_utc) FROM telemetry_samples;";
         var lastRaw = await lastCmd.ExecuteScalarAsync(cancellationToken) as string;
-        DateTimeOffset? lastTs = !string.IsNullOrEmpty(lastRaw) && DateTimeOffset.TryParse(lastRaw, out var parsed)
+        DateTimeOffset? lastTs = !string.IsNullOrEmpty(lastRaw) && DateTimeOffset.TryParse(
+            lastRaw,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var parsed)
             ? parsed
             : null;
 
@@ -447,23 +488,23 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
     }
 
     /// <summary>
-    /// Deterministically reduces a sorted time series to at most <paramref name="maxPoints"/>
-    /// while preserving both the earliest and latest observations.
+    /// Deterministically reduces a sorted sequence to at most <paramref name="maxPoints"/>
+    /// while preserving both the earliest and latest entries.
     /// </summary>
-    public static IReadOnlyList<TelemetrySample> Downsample(IReadOnlyList<TelemetrySample> samples, int maxPoints)
+    public static IReadOnlyList<T> Downsample<T>(IReadOnlyList<T> items, int maxPoints)
     {
-        if (samples.Count <= maxPoints || maxPoints <= 1)
+        if (items.Count <= maxPoints || maxPoints <= 1)
         {
-            return maxPoints == 1 && samples.Count > 1 ? [samples[^1]] : samples;
+            return maxPoints == 1 && items.Count > 1 ? [items[^1]] : items;
         }
 
-        var result = new List<TelemetrySample>(maxPoints);
-        var step = (double)(samples.Count - 1) / (maxPoints - 1);
+        var result = new List<T>(maxPoints);
+        var step = (double)(items.Count - 1) / (maxPoints - 1);
         for (var i = 0; i < maxPoints; i++)
         {
             var idx = (int)Math.Round(i * step);
-            idx = Math.Clamp(idx, 0, samples.Count - 1);
-            result.Add(samples[idx]);
+            idx = Math.Clamp(idx, 0, items.Count - 1);
+            result.Add(items[idx]);
         }
         return result;
     }
@@ -474,7 +515,7 @@ public sealed class SqliteTelemetryRepository : ITelemetryRepository
         await conn.OpenAsync(cancellationToken);
 
         await using var pragma = conn.CreateCommand();
-        pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
+        pragma.CommandText = "PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
         await pragma.ExecuteNonQueryAsync(cancellationToken);
 
         return conn;

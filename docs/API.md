@@ -27,7 +27,7 @@ Public readiness/liveness endpoint.
 ## Ingestion
 
 ### `POST /api/v1/ingest` *(auth required)*
-Accepts a single host telemetry snapshot from `syspulse-agent`. Max payload: `256 KB`.
+Accepts a single host telemetry snapshot from `syspulse-agent`. Max payload: `256 KB`. Enforces a single `X-Api-Key` header (duplicate headers return `401`), finite non-negative rates, bounded collection cardinality, and `timestamp_utc <= now + 5m`.
 
 ```json
 {
@@ -89,7 +89,7 @@ Response: `202 Accepted`
 ## Real-Time Streaming
 
 ### `GET /api/v1/stream`
-Server-Sent Events (`text/event-stream`). Optional query `?hostId=<id>`.
+Server-Sent Events (`text/event-stream`). Optional query `?hostId=<id>`. Enforces a default cap of `128` concurrent subscribers (`429 Too Many Requests` when saturated).
 
 - `event: telemetry` — JSON payload matching the latest ingested `TelemetrySample`.
 - `event: alert` — JSON payload for newly fired or resolved `AlertEvent`.
@@ -105,7 +105,7 @@ Server-Sent Events (`text/event-stream`). Optional query `?hostId=<id>`.
 - `GET /api/v1/alerts?status=active|all&limit=50` — returns active or recent alert transitions.
 - `GET /api/v1/rules` — lists all configured alert rules.
 - `POST /api/v1/rules` *(auth required)* — creates a rule (`metric`, `operator`: `Gt|Lt`, `threshold`, `severity`: `Info|Warning|Critical`, `for_seconds`, `cooldown_seconds`, `enabled`, `name`).
-- `PUT /api/v1/rules/{id}` *(auth required)* — updates an existing rule.
+- `PUT /api/v1/rules/{id}` *(auth required)* — updates an existing rule (resets alert state if `metric`, `operator`, `threshold`, or `enabled` changes).
 - `DELETE /api/v1/rules/{id}` *(auth required)* — deletes a rule.
 
 Supported alert metrics:

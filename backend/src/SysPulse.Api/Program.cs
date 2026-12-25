@@ -49,18 +49,24 @@ builder.Services.AddCors(options =>
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.AddFixedWindowLimiter("ingest", limiter =>
-    {
-        limiter.PermitLimit = 120;
-        limiter.Window = TimeSpan.FromMinutes(1);
-        limiter.QueueLimit = 0;
-    });
-    options.AddFixedWindowLimiter("read", limiter =>
-    {
-        limiter.PermitLimit = 240;
-        limiter.Window = TimeSpan.FromMinutes(1);
-        limiter.QueueLimit = 0;
-    });
+    options.AddPolicy("ingest", context =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            context.Connection.RemoteIpAddress?.ToString() ?? "local",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 120,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            }));
+    options.AddPolicy("read", context =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            context.Connection.RemoteIpAddress?.ToString() ?? "local",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 240,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            }));
 });
 
 builder.Services.AddSingleton<ITelemetryRepository>(sp =>
@@ -198,11 +204,19 @@ app.MapGet("/api/v1/stream", async (
     string? hostId,
     CancellationToken ct) =>
 {
+    var subscription = broadcaster.TrySubscribe(hostId);
+    if (subscription is null)
+    {
+        context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+        await context.Response.WriteAsJsonAsync(new { error = "maximum SSE subscriber limit reached" }, ct);
+        return;
+    }
+
     context.Response.Headers.ContentType = "text/event-stream";
     context.Response.Headers.CacheControl = "no-cache";
     context.Response.Headers["X-Accel-Buffering"] = "no";
 
-    var (subId, reader) = broadcaster.Subscribe(hostId);
+    var (subId, reader) = subscription.Value;
     try
     {
         await context.Response.WriteAsync(": connected\n\n", ct);
@@ -332,6 +346,7 @@ app.MapPut("/api/v1/rules/{id}", async (
     string id,
     UpsertRuleRequest request,
     ITelemetryRepository repository,
+    AlertEngine alertEngine,
     CancellationToken ct) =>
 {
     var validationError = ValidateRuleRequest(request);
@@ -360,6 +375,13 @@ app.MapPut("/api/v1/rules/{id}", async (
     };
 
     await repository.UpsertRuleAsync(updated, ct);
+    if (existing.Metric != updated.Metric
+        || existing.Operator != updated.Operator
+        || Math.Abs(existing.Threshold - updated.Threshold) > double.Epsilon
+        || existing.Enabled != updated.Enabled)
+    {
+        alertEngine.ForgetRule(updated.Id);
+    }
     return Results.Ok(updated);
 })
 .AddEndpointFilter(apiKeyFilter)
@@ -391,9 +413,22 @@ static string? ValidateSample(TelemetrySample sample)
     {
         return "unsupported schema_version (expected 1)";
     }
+    if (sample.Host is null || sample.Cpu is null || sample.Memory is null || sample.Load is null
+        || sample.Disks is null || sample.Networks is null || sample.Thermals is null)
+    {
+        return "telemetry sections must not be null";
+    }
+    if (sample.TimestampUtc > DateTimeOffset.UtcNow.AddMinutes(5))
+    {
+        return "timestamp_utc cannot be more than 5 minutes in the future";
+    }
     if (string.IsNullOrWhiteSpace(sample.Host.HostId) || sample.Host.HostId.Length > 128)
     {
         return "invalid host.host_id";
+    }
+    if (sample.Host.Hostname.Length > 255 || sample.Host.KernelRelease.Length > 128)
+    {
+        return "host metadata exceeds maximum length";
     }
     if (!double.IsFinite(sample.Cpu.TotalPercent) || sample.Cpu.TotalPercent < 0 || sample.Cpu.TotalPercent > 100.01)
     {
@@ -407,18 +442,45 @@ static string? ValidateSample(TelemetrySample sample)
     {
         return "invalid load.one_min";
     }
+    if (sample.Cpu.Cores is null || sample.Cpu.Cores.Count > 512
+        || sample.Disks.Count > 128 || sample.Networks.Count > 128 || sample.Thermals.Count > 256)
+    {
+        return "telemetry collection exceeds maximum allowed cardinality";
+    }
+    if (sample.Disks.Any(d => d is null || !double.IsFinite(d.ReadBytesPerSec) || d.ReadBytesPerSec < 0
+            || !double.IsFinite(d.WriteBytesPerSec) || d.WriteBytesPerSec < 0))
+    {
+        return "invalid disk throughput metric";
+    }
+    if (sample.Networks.Any(n => n is null || !double.IsFinite(n.RxBytesPerSec) || n.RxBytesPerSec < 0
+            || !double.IsFinite(n.TxBytesPerSec) || n.TxBytesPerSec < 0))
+    {
+        return "invalid network throughput metric";
+    }
+    if (sample.Thermals.Any(t => t is null || !double.IsFinite(t.TempCelsius)))
+    {
+        return "invalid thermal sensor metric";
+    }
     return null;
 }
 
 static string? ValidateRuleRequest(UpsertRuleRequest request)
 {
-    if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Length > 120)
+    if (string.IsNullOrWhiteSpace(request.Name) || request.Name.Trim().Length > 120)
     {
         return "rule name must be between 1 and 120 characters";
     }
-    if (!AlertEngine.SupportedMetrics.Contains(request.Metric))
+    if (request.Metric is null || !AlertEngine.SupportedMetrics.Contains(request.Metric.Trim()))
     {
         return $"unsupported metric '{request.Metric}'";
+    }
+    if (!Enum.IsDefined(request.Operator))
+    {
+        return "invalid alert operator";
+    }
+    if (!Enum.IsDefined(request.Severity))
+    {
+        return "invalid alert severity";
     }
     if (!double.IsFinite(request.Threshold))
     {

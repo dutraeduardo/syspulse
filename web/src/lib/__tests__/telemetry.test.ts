@@ -4,6 +4,7 @@ import { buildChartGeometry, computeBounds } from "../chart";
 import {
   formatBytes,
   formatCelsius,
+  formatClockTime,
   formatPercent,
   formatRate,
   formatUptime,
@@ -23,6 +24,7 @@ describe("formatters", () => {
     assert.equal(formatPercent(Number.NaN), "0.0%");
     assert.equal(formatUptime(90061), "1d 1h 1m");
     assert.equal(formatCelsius(55.75), "55.8 °C");
+    assert.equal(formatClockTime("not-a-timestamp"), "--:--:--");
   });
 });
 
@@ -66,5 +68,16 @@ describe("SSE parser", () => {
       data: '{"status":"Firing"}',
     });
     assert.equal(parsed.remainder, 'event: telemetry\ndata: {"partial":');
+  });
+
+  it("handles CRLF delimiters and multi-line data blocks", () => {
+    const crlf = "event: alert\r\ndata: line1\r\ndata: line2\r\n\r\n";
+    const parsed = parseSseChunk(crlf);
+    assert.equal(parsed.frames.length, 1);
+    assert.deepEqual(parsed.frames[0], {
+      event: "alert",
+      data: "line1\nline2",
+    });
+    assert.equal(parsed.remainder, "");
   });
 });
